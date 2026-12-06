@@ -7,9 +7,9 @@ use crate::{
     aes::calculate_cipher_text_size,
     certificate_store::*,
     from_hex, hash,
-    policy::aes::{
-        Aes128Sha256RsaOaep, AesAsymmetricEncryptionAlgorithm, AesSecurityPolicy, OaepSha1,
-        OaepSha256, Pkcs1v15,
+    policy::rsa::{
+        Aes128Sha256RsaOaep, OaepSha1, OaepSha256, Pkcs1v15, RsaAsymmetricEncryptionAlgorithm,
+        RsaSecurityPolicy,
     },
     random,
     tests::{
@@ -28,6 +28,45 @@ fn create_cert() {
     println!("Not before = {not_before}");
     let not_after = x509.not_after().unwrap().to_string();
     println!("Not after = {not_after}");
+}
+
+#[test]
+fn cert_common_name_and_file_name() {
+    // The common name format is used for file names in the certificate store,
+    // so it must not change, or existing trusted certificates will not be found.
+    let (x509, _) = make_test_cert_1024();
+    assert_eq!(x509.common_name().unwrap(), "CN=x");
+    let file_name = CertificateStore::cert_file_name(&x509);
+    assert_eq!(
+        file_name,
+        format!("CN=x [{}].der", x509.thumbprint().as_hex_string())
+    );
+}
+
+#[test]
+fn created_cert_is_self_signed() {
+    use x509_cert::der::Decode;
+
+    let (x509, _) = make_test_cert_1024();
+    let cert = x509_cert::Certificate::from_der(&x509.to_der().unwrap()).unwrap();
+    let tbs = cert.tbs_certificate();
+    assert_eq!(tbs.issuer(), tbs.subject());
+
+    // Each extension must only appear once, or the certificate is invalid.
+    let mut oids: Vec<_> = tbs
+        .extensions()
+        .unwrap()
+        .iter()
+        .map(|e| e.extn_id)
+        .collect();
+    let count = oids.len();
+    oids.sort();
+    oids.dedup();
+    assert_eq!(
+        count,
+        oids.len(),
+        "Certificate contains duplicate extensions"
+    );
 }
 
 #[test]
@@ -239,7 +278,7 @@ fn calculate_cipher_text_size2() {
     let (cert, private_key) = make_test_cert_1024();
     let public_key = cert.public_key().unwrap();
 
-    fn inner_test<T: AesAsymmetricEncryptionAlgorithm>(
+    fn inner_test<T: RsaAsymmetricEncryptionAlgorithm>(
         private_key: &PrivateKey,
         public_key: &PublicKey,
     ) {
@@ -408,7 +447,7 @@ fn certificate_with_hostname_mismatch() {
     // Create a certificate and ensure that when the hostname does not match, the verification fails
     // with the correct error
     let result = cert.is_hostname_valid(&wrong_host_name).unwrap_err();
-    assert_eq!(result, StatusCode::BadCertificateHostNameInvalid);
+    assert_eq!(result.status(), StatusCode::BadCertificateHostNameInvalid);
 
     // Create a certificate and ensure that when the hostname does  match, the verification succeeds
     cert.is_hostname_valid(APPLICATION_HOSTNAME).unwrap();
@@ -426,7 +465,7 @@ fn certificate_with_application_uri_mismatch() {
 
     // Compare the certificate to the wrong application uri in the description, expect error
     let result = cert.is_application_uri_valid("urn:WrongURI").unwrap_err();
-    assert_eq!(result, StatusCode::BadCertificateUriInvalid);
+    assert_eq!(result.status(), StatusCode::BadCertificateUriInvalid);
 
     // Compare the certificate to the correct application uri in the description, expect success
     cert.is_application_uri_valid(APPLICATION_URI).unwrap();
@@ -447,7 +486,7 @@ fn encrypt_decrypt_password() {
     )
     .unwrap();
     let password2 = legacy_secret_decrypt::<
-        <Aes128Sha256RsaOaep as AesSecurityPolicy>::AsymmetricEncryption,
+        <Aes128Sha256RsaOaep as RsaSecurityPolicy>::AsymmetricEncryption,
     >(&secret, nonce.as_ref(), &pkey)
     .unwrap();
 
@@ -455,4 +494,21 @@ fn encrypt_decrypt_password() {
         password,
         String::from_utf8(password2.value.unwrap()).unwrap()
     );
+}
+
+/// A server whose certificate is signed by a CA sends the chain that issued it, which OPC UA Part 6
+/// allows in an ApplicationInstanceCertificate. Decoding must yield the leading certificate rather
+/// than fail on the ones behind it — Siemens WinCC Unified sends two, and no endpoint it advertises
+/// can be used otherwise.
+#[test]
+fn from_der_reads_the_first_certificate_of_a_chain() {
+    let (leaf, _) = make_test_cert_2048();
+    let (issuer, _) = make_test_cert_2048();
+    let mut chain = leaf.to_der().unwrap();
+    chain.extend_from_slice(&issuer.to_der().unwrap());
+
+    let read = X509::from_der(&chain).unwrap();
+
+    assert_eq!(read.subject_name(), leaf.subject_name());
+    assert_eq!(read.to_der().unwrap(), leaf.to_der().unwrap());
 }

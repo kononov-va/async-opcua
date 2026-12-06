@@ -149,7 +149,7 @@ impl InMemoryNodeManagerImpl for TestNodeManagerImpl {
         if self
             .issues
             .fatal_read
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
                 if f > 0 {
                     Some(f - 1)
                 } else {
@@ -894,7 +894,7 @@ impl TestNodeManagerImpl {
                 results[idx] = StatusCode::BadInvalidTimestamp;
             }
         }
-        to_update.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        to_update.sort_by_key(|a| a.timestamp);
 
         let now = DateTime::now();
         let mut index = 0;

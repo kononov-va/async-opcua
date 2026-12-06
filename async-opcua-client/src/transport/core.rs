@@ -8,12 +8,12 @@ use opcua_core::{trace_read_lock, RequestMessage, ResponseMessage};
 use tracing::{debug, error, trace, warn};
 
 use opcua_core::comms::buffer::SendBuffer;
-use opcua_core::comms::message_chunk::MessageIsFinalType;
+use opcua_core::comms::message_chunk::{MessageFinalError, MessageIsFinalType};
 use opcua_core::comms::{
     chunker::Chunker, message_chunk::MessageChunk, message_chunk_info::ChunkInfo,
     tcp_codec::Message,
 };
-use opcua_types::{Error, StatusCode};
+use opcua_types::{Error, StatusCode, UAString};
 
 use crate::transport::state::SecureChannelState;
 use crate::transport::RequestRecv;
@@ -21,11 +21,11 @@ use crate::transport::RequestRecv;
 #[derive(Debug)]
 struct MessageChunkWithChunkInfo {
     header: ChunkInfo,
-    data_with_header: Vec<u8>,
+    data_with_header: bytes::Bytes,
 }
 
 pub(crate) struct MessageState {
-    callback: tokio::sync::oneshot::Sender<Result<ResponseMessage, StatusCode>>,
+    callback: tokio::sync::oneshot::Sender<Result<ResponseMessage, Error>>,
     chunks: Vec<MessageChunkWithChunkInfo>,
     deadline: Instant,
     span: tracing::Span,
@@ -77,7 +77,7 @@ pub struct OutgoingMessage {
     /// The actual request message to send.
     pub request: RequestMessage,
     /// A callback that should be called when a response is received.
-    pub callback: Option<tokio::sync::oneshot::Sender<Result<ResponseMessage, StatusCode>>>,
+    pub callback: Option<tokio::sync::oneshot::Sender<Result<ResponseMessage, Error>>>,
     /// Deadline for the request.
     pub deadline: Instant,
     /// An optional tracing span to attach to the request.
@@ -142,36 +142,42 @@ impl TransportState {
     }
 
     /// Store incoming messages in the message state.
-    pub fn handle_incoming_message(&mut self, message: Message) -> Result<(), StatusCode> {
-        let status = match message {
+    pub fn handle_incoming_message(&mut self, message: Message) -> Result<(), Error> {
+        match message {
             Message::Acknowledge(ack) => {
                 debug!("Reader got an unexpected ack {:?}", ack);
-                StatusCode::BadUnexpectedError
+                Err(Error::new(
+                    StatusCode::BadUnexpectedError,
+                    "Received an unexpected ACK from the server",
+                ))
             }
-            Message::Chunk(chunk) => self.process_chunk(chunk).err().unwrap_or(StatusCode::Good),
+            Message::Chunk(chunk) => {
+                self.process_chunk(chunk)?;
+                Ok(())
+            }
             Message::Error(error) => {
                 error!(
                     "Received error {} from server. Reason: {}",
                     error.error, error.reason
                 );
-                error.error
+                Err(Error::new(
+                    error.error,
+                    format!("Received error from server. Reason: {}", error.reason),
+                ))
             }
             m => {
                 error!("Expected a recognized message, got {:?}", m);
-                StatusCode::BadUnexpectedError
+                Err(Error::new(
+                    StatusCode::BadUnexpectedError,
+                    format!("Expected a chunk or error, got {:?}", m),
+                ))
             }
-        };
-
-        if status.is_good() {
-            Ok(())
-        } else {
-            Err(status)
         }
     }
 
     /// Call this if sending a message fails. This will notify the waiting request
     /// that the message could not be sent.
-    pub fn message_send_failed(&mut self, request_id: u32, err: StatusCode) {
+    pub fn message_send_failed(&mut self, request_id: u32, err: Error) {
         if let Some(message_state) = self.message_states.remove(&request_id) {
             message_state.span.in_scope(|| {
                 debug!(
@@ -203,18 +209,24 @@ impl TransportState {
                 state.span.in_scope(|| {
                     debug!("Message timed out, request_id = {id}");
                 });
-                let _ = state.callback.send(Err(StatusCode::BadTimeout));
+                let _ = state.callback.send(Err(Error::new(
+                    StatusCode::BadTimeout,
+                    "Message timed out",
+                )
+                .with_request_id(id)));
             }
         }
         next_timeout
     }
 
-    fn process_chunk(&mut self, chunk: MessageChunk) -> Result<(), StatusCode> {
-        let secure_channel = trace_read_lock!(self.channel_state.secure_channel());
-        let chunk = secure_channel.verify_and_remove_security(chunk.data)?;
-
-        let chunk_info = chunk.chunk_info(&secure_channel)?;
-        drop(secure_channel);
+    fn process_chunk(&mut self, chunk: MessageChunk) -> Result<(), Error> {
+        let (chunk, chunk_info, decoding_options) = {
+            let secure_channel = trace_read_lock!(self.channel_state.secure_channel());
+            let chunk = secure_channel.verify_and_remove_security(chunk.data)?;
+            let chunk_info = chunk.chunk_info(&secure_channel)?;
+            let decoding_options = secure_channel.decoding_options();
+            (chunk, chunk_info, decoding_options)
+        };
         let req_id = chunk_info.sequence_header.request_id;
 
         self.sequence_numbers
@@ -255,19 +267,28 @@ impl TransportState {
                     let message_state = self.message_states.remove(&req_id).unwrap();
                     message_state.span.in_scope(|| {
                         error!("Message {} exceeded max chunk count", req_id);
-                        let _ = message_state
-                            .callback
-                            .send(Err(StatusCode::BadEncodingLimitsExceeded));
+                        let _ = message_state.callback.send(Err(Error::new(
+                            StatusCode::BadEncodingLimitsExceeded,
+                            "Message exceeded max chunk count",
+                        )
+                        .with_request_id(req_id)));
                     });
                 }
             }
             MessageIsFinalType::FinalError => {
+                let err = match chunk.final_error_body(&chunk_info, &decoding_options) {
+                    Ok(err) => err,
+                    Err(_) => MessageFinalError {
+                        status: StatusCode::BadCommunicationError,
+                        reason: UAString::null(),
+                    },
+                };
                 let message_state = self.message_states.remove(&req_id).unwrap();
                 message_state.span.in_scope(|| {
-                    warn!("Message marked as final error, request_id = {req_id}");
-                    let _ = message_state
-                        .callback
-                        .send(Err(StatusCode::BadCommunicationError));
+                    warn!(
+                        "Message marked as final error, request_id = {req_id}, status = {}, reason = {}", err.status, err.reason
+                    );
+                    let _ = message_state.callback.send(Err(Error::new(err.status, format!("Message marked final error: {}", err.reason)).with_request_id(req_id)));
                 });
             }
             MessageIsFinalType::Final => {
@@ -285,19 +306,41 @@ impl TransportState {
                 drop(_h);
                 let message_state = self.message_states.remove(&req_id).unwrap();
                 let _h = message_state.span.enter();
-                let in_chunks = Self::merge_chunks(message_state.chunks).inspect_err(|e| {
-                    error!("Failed to merge chunks for message, request_id = {req_id}: {e}");
-                })?;
-                let message = self
-                    .turn_received_chunks_into_message(&in_chunks)
-                    .inspect_err(|e| {
-                        error!("Failed to decode incoming message, request_id = {req_id}: {e}")
-                    })?;
+                // The request is already out of `message_states`. If we can't read the message the
+                // transport closes and nobody else will answer it, so tell the caller what went wrong.
+                let in_chunks = match Self::merge_chunks(message_state.chunks) {
+                    Ok(chunks) => chunks,
+                    Err(e) => {
+                        error!("Failed to merge chunks for message, request_id = {req_id}: {e}");
+                        let _ = message_state
+                            .callback
+                            .send(Err(e.clone().with_request_id(req_id)));
+                        return Err(e);
+                    }
+                };
+                let message = match self.turn_received_chunks_into_message(&in_chunks) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        error!("Failed to decode incoming message, request_id = {req_id}: {e}");
+                        let _ = message_state
+                            .callback
+                            .send(Err(e.clone().with_request_id(req_id)));
+                        return Err(e);
+                    }
+                };
 
                 // If the message is a response to opening a secure channel, we need to update encryption keys
                 // right now. If we wait, we risk new messages using the new encryption keys arriving before
                 // we've updated the secure channel.
                 if let ResponseMessage::OpenSecureChannel(msg) = &message {
+                    let service_result = msg.response_header.service_result;
+                    if !service_result.is_good() {
+                        error!("OpenSecureChannel response failed, request_id = {req_id}: {service_result}");
+                        return Err(Error::new(
+                            service_result,
+                            "OpenSecureChannel received service fault from server",
+                        ));
+                    }
                     self.channel_state.end_issue_or_renew_secure_channel(msg).inspect_err(|e| {
                         error!("Failed to process OpenSecureChannel response, request_id = {req_id}: {e}");
                     })?;
@@ -322,7 +365,7 @@ impl TransportState {
 
     fn merge_chunks(
         mut chunks: Vec<MessageChunkWithChunkInfo>,
-    ) -> Result<Vec<MessageChunk>, StatusCode> {
+    ) -> Result<Vec<MessageChunk>, Error> {
         if chunks.len() == 1 {
             return Ok(vec![MessageChunk {
                 data: chunks.pop().unwrap().data_with_header,
@@ -373,7 +416,9 @@ impl TransportState {
             pending.span.in_scope(|| {
                 debug!("Transport is closing, failing pending request");
             });
-            let _ = pending.callback.send(Err(request_status));
+            let _ = pending
+                .callback
+                .send(Err(Error::new(request_status, "Transport is closing")));
         }
 
         // Make sure we also send a bad status for any remaining messages in the queue
@@ -383,7 +428,7 @@ impl TransportState {
         // recv is no longer blocking.
         while let Some(msg) = self.outgoing_recv.recv().await {
             if let Some(cb) = msg.callback {
-                let _ = cb.send(Err(request_status));
+                let _ = cb.send(Err(Error::new(request_status, "Transport is closing")));
             }
         }
 

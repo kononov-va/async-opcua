@@ -11,12 +11,13 @@ use tracing::{debug, debug_span, error, trace, warn};
 use opcua_core::{
     comms::{
         secure_channel::SecureChannel, security_header::SecurityHeader, tcp_types::ErrorMessage,
+        url::hostname_from_url,
     },
     config::Config,
     handle::AtomicHandle,
     sync::RwLock,
 };
-use opcua_crypto::{CertificateStore, SecurityPolicy};
+use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy};
 use opcua_types::{
     ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
     OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader, SecurityTokenRequestType,
@@ -27,7 +28,7 @@ use tracing_futures::Instrument;
 
 use crate::{
     authenticator::UserToken,
-    info::ServerInfo,
+    info::{with_host, ServerInfo},
     node_manager::NodeManagers,
     subscriptions::SubscriptionCache,
     transport::tcp::{Request, TcpTransport, TransportPollResult},
@@ -140,7 +141,10 @@ impl<T: Connector> SessionStarter<T> {
             }
             r = &mut fut => {
                 match r {
-                    Ok(t) => t,
+                    Ok(t) => {
+                        on_connect(StatusCode::Good);
+                        t
+                    }
                     Err(e) => {
                         on_connect(e);
                         span.in_scope(|| {
@@ -175,7 +179,7 @@ impl SessionController {
     ) -> Self {
         let channel = SecureChannel::new(
             certificate_store.clone(),
-            opcua_core::comms::secure_channel::Role::Server,
+            SecureChannelRole::Server,
             Arc::new(RwLock::new(info.initial_encoding_context())),
         );
 
@@ -387,10 +391,14 @@ impl SessionController {
             }
             RequestMessage::FindServers(request) => {
                 let _h = span.enter();
-                let desc = self.info.config.application_description();
+                let mut desc = self.info.config.application_description();
+                // Name the host that the client dialled, as GetEndpoints does.
+                if let Ok(hostname) = hostname_from_url(request.endpoint_url.as_ref()) {
+                    desc.discovery_urls = desc
+                        .discovery_urls
+                        .map(|urls| urls.iter().map(|u| with_host(u, &hostname)).collect());
+                }
                 let mut servers = vec![desc];
-
-                // TODO endpoint URL
 
                 // TODO localeids, filter out servers that do not support locale ids
 
@@ -716,14 +724,14 @@ impl SessionController {
             .validate_secure_channel_nonce_length(&request.client_nonce)?;
         self.channel
             .set_remote_nonce_from_byte_string(&request.client_nonce)?;
-        self.channel.create_random_nonce();
+        self.channel.begin_diffie_hellman_exchange();
 
         let security_policy = self.channel.security_policy();
         if security_policy != SecurityPolicy::None
             && (security_mode == MessageSecurityMode::Sign
                 || security_mode == MessageSecurityMode::SignAndEncrypt)
         {
-            self.channel.derive_keys();
+            self.channel.derive_keys()?;
         }
 
         let response = OpenSecureChannelResponse {

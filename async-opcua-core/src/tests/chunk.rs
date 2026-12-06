@@ -1,5 +1,6 @@
 use std::io::{Cursor, Write};
 
+use opcua_crypto::SecureChannelRole;
 use opcua_types::{
     BinaryDecodable, ByteString, DataValue, DateTime, DecodingOptions, DiagnosticBits,
     ExtensionObject, MessageSecurityMode, NodeId, OpenSecureChannelRequest, ReadResponse,
@@ -9,7 +10,7 @@ use tracing::trace;
 
 use crate::{
     comms::{
-        chunker::*, message_chunk::*, secure_channel::*, sequence_number::SequenceNumberHandle,
+        chunker::*, message_chunk::*, sequence_number::SequenceNumberHandle,
         tcp_types::MIN_CHUNK_SIZE,
     },
     tests::*,
@@ -64,11 +65,13 @@ fn set_chunk_sequence_number(
     let old_sequence_number = chunk_info.sequence_header.sequence_number;
     chunk_info.sequence_header.sequence_number = sequence_number;
     // Write the sequence header out again with new value
-    let mut stream = Cursor::new(&mut chunk.data[..]);
+    let mut data = chunk.data.to_vec();
+    let mut stream = Cursor::new(&mut data[..]);
     stream.set_position(chunk_info.sequence_header_offset as u64);
     let ctx_r = ContextOwned::default();
     let ctx = ctx_r.context();
     let _ = chunk_info.sequence_header.encode(&mut stream, &ctx);
+    chunk.data = bytes::Bytes::from(data);
     old_sequence_number
 }
 
@@ -82,11 +85,13 @@ fn set_chunk_request_id(
     let old_request_id = chunk_info.sequence_header.request_id;
     chunk_info.sequence_header.request_id = request_id;
     // Write the sequence header out again with new value
-    let mut stream = Cursor::new(&mut chunk.data[..]);
+    let mut data = chunk.data.to_vec();
+    let mut stream = Cursor::new(&mut data[..]);
     stream.set_position(chunk_info.sequence_header_offset as u64);
     let ctx_r = ContextOwned::default();
     let ctx = ctx_r.context();
     let _ = chunk_info.sequence_header.encode(&mut stream, &ctx);
+    chunk.data = bytes::Bytes::from(data);
     old_request_id
 }
 
@@ -184,7 +189,13 @@ fn chunk_multi_chunk_intermediate_final() {
 fn max_message_size() {
     let _ = Test::setup();
 
-    let secure_channel = SecureChannel::new_no_certificate_store();
+    // Client stack should report BadRequestTooLarge, server BadResponseTooLarge
+    max_message_size_inner(SecureChannelRole::Client, StatusCode::BadRequestTooLarge);
+    max_message_size_inner(SecureChannelRole::Server, StatusCode::BadResponseTooLarge);
+}
+
+fn max_message_size_inner(role: SecureChannelRole, expected_status: StatusCode) {
+    let secure_channel = SecureChannel::new_no_certificate_store_with_role(role);
 
     let response = make_large_read_response();
 
@@ -215,7 +226,7 @@ fn max_message_size() {
         &response,
     )
     .unwrap_err();
-    assert_eq!(err.status(), StatusCode::BadResponseTooLarge);
+    assert_eq!(err.status(), expected_status);
 }
 
 fn validate_chunk_sequence_numbers(
@@ -224,7 +235,7 @@ fn validate_chunk_sequence_numbers(
     sequence_numbers: &mut SequenceNumberHandle,
 ) -> Result<(), StatusCode> {
     for chunk in chunks {
-        let chunk_info = chunk.chunk_info(&secure_channel)?;
+        let chunk_info = chunk.chunk_info(secure_channel)?;
         sequence_numbers.validate_and_increment(chunk_info.sequence_header.sequence_number)?;
     }
     Ok(())
@@ -255,7 +266,7 @@ fn validate_chunks_secure_channel_id() {
     validate_chunk_sequence_numbers(&secure_channel, &chunks, &mut sequence_number.clone())
         .unwrap();
     // Expect this to work
-    let _ = Chunker::validate_chunks(&secure_channel, &chunks).unwrap();
+    Chunker::validate_chunks(&secure_channel, &chunks).unwrap();
 
     // Test secure channel id mismatch
     let old_secure_channel_id = secure_channel.secure_channel_id();
@@ -350,7 +361,7 @@ fn validate_chunks_request_id() {
     assert!(chunks.len() > 1);
 
     // Expect this to work
-    let _ = Chunker::validate_chunks(&secure_channel, &chunks).unwrap();
+    Chunker::validate_chunks(&secure_channel, &chunks).unwrap();
 
     // Hack the request id so first chunk request id says 101 while the rest say 100
     let _ = set_chunk_request_id(&mut chunks[0], &secure_channel, 101);
@@ -441,8 +452,8 @@ fn open_secure_channel_response() {
     let chunks = vec![chunk];
 
     let decoded: Result<ResponseMessage, _> = Chunker::decode(&chunks, &secure_channel, None);
-    if decoded.is_err() {
-        panic!("Got error {:?}", decoded.unwrap_err());
+    if let Err(e) = decoded {
+        panic!("Got error {:?}", e);
     }
     let message = Chunker::decode(&chunks, &secure_channel, None).unwrap();
     //debug!("message = {:#?}", message);
@@ -585,7 +596,7 @@ fn asymmetric_decrypt_and_verify_sample_chunk() {
     secure_channel.set_private_key(Some(our_key));
 
     let _ = secure_channel
-        .verify_and_remove_security(message_data)
+        .verify_and_remove_security(message_data.into())
         .unwrap();
 }
 

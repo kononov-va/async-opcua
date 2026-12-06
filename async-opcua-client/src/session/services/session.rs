@@ -14,8 +14,8 @@ use opcua_types::{
     SignedSoftwareCertificate, StatusCode, UAString, UserNameIdentityToken, UserTokenType,
     X509IdentityToken,
 };
-use rsa::RsaPrivateKey;
-use tracing::{debug_span, error, info_span, Instrument};
+use rsa::PrivateKey as RsaPrivateKey;
+use tracing::{debug_span, error, info_span, warn, Instrument};
 
 use crate::{
     session::{
@@ -157,10 +157,12 @@ impl<'a> CreateSession<'a> {
 impl UARequest for CreateSession<'_> {
     type Out = CreateSessionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, Error>
     where
         Self: 'a,
     {
+        let security_policy = channel.security_policy();
+
         let span = info_span!(
             "Sending CreateSession request",
             endpoint = %self.endpoint_url,
@@ -202,46 +204,52 @@ impl UARequest for CreateSession<'_> {
             builder_debug!(self, "create_session, success");
             process_service_result(&response.response_header)?;
 
-            let security_policy = channel.security_policy();
+            let server_certificate = {
+                let check_result = Self::check_server_certificate(
+                    self.endpoint,
+                    &response,
+                    security_policy,
+                    self.certificate_store,
+                );
 
-            if security_policy != SecurityPolicy::None {
-                if let Ok(server_certificate) =
-                    opcua_crypto::X509::from_byte_string(&response.server_certificate)
-                {
-                    // Validate server certificate against hostname and application_uri
-                    let hostname = hostname_from_url(self.endpoint.endpoint_url.as_ref())
-                        .map_err(|_| StatusCode::BadUnexpectedError)?;
-                    let application_uri = self.endpoint.server.application_uri.as_ref();
-
-                    let certificate_store = trace_write_lock!(self.certificate_store);
-                    certificate_store
-                        .validate_or_reject_application_instance_cert(
-                            &server_certificate,
+                match (check_result, security_policy) {
+                    (Ok(Some(cert)), SecurityPolicy::None) => Some(cert),
+                    (Ok(Some(cert)), _) => {
+                        opcua_crypto::verify_signature_data(
+                            &response.server_signature,
                             security_policy,
-                            Some(&hostname),
-                            Some(application_uri),
+                            &cert,
+                            self.client_certificate.as_ref().ok_or_else(|| {
+                                Error::new(
+                                    StatusCode::BadCertificateInvalid,
+                                    "Missing client certificate in request",
+                                )
+                            })?,
+                            client_nonce.as_ref(),
                         )
                         .inspect_err(|e| {
-                            error!("Rejected server certificate in create session response: {e}");
+                            error!(
+                                "Failed to verify server signature in create session response: {e}"
+                            );
                         })?;
-
-                    opcua_crypto::verify_signature_data(
-                        &response.server_signature,
-                        security_policy,
-                        &server_certificate,
-                        self.client_certificate
-                            .as_ref()
-                            .ok_or(StatusCode::BadCertificateInvalid)?,
-                        client_nonce.as_ref(),
-                    )
-                    .inspect_err(|e| {
-                        error!("Failed to verify server signature in create session response: {e}");
-                    })?;
-                } else {
-                    error!("Failed to parse server certificate in create session response");
-                    return Err(StatusCode::BadCertificateInvalid);
+                        Some(cert)
+                    }
+                    (Err(e), SecurityPolicy::None) => {
+                        warn!("Failed to decode and validate server certificate: {e}, proceeding without a valid server certificate");
+                        None
+                    }
+                    (Err(e), _) => {
+                        return Err(e);
+                    }
+                    (Ok(None), SecurityPolicy::None) => None,
+                    (Ok(None), _) => {
+                        return Err(Error::new(
+                            StatusCode::BadCertificateInvalid,
+                            "Server returned no certificate for non-None security policy",
+                        ));
+                    }
                 }
-            }
+            };
 
             tracing::debug!(
                 "Successfully created session, session_id = {}, max_request_message_size = {}, revised_session_timeout = {}",
@@ -253,7 +261,7 @@ impl UARequest for CreateSession<'_> {
             channel
                 .update_from_created_session(
                     &response.server_nonce,
-                    &response.server_certificate,
+                    server_certificate,
                     &response.authentication_token,
                 )
                 .inspect_err(|e| {
@@ -265,6 +273,67 @@ impl UARequest for CreateSession<'_> {
             tracing::error!("create_session failed");
             Err(process_unexpected_response(response))
         }
+    }
+}
+
+impl<'a> CreateSession<'a> {
+    fn check_server_certificate(
+        endpoint: &EndpointDescription,
+        response: &CreateSessionResponse,
+        security_policy: SecurityPolicy,
+        certificate_store: &RwLock<CertificateStore>,
+    ) -> Result<Option<X509>, Error> {
+        if response.server_certificate.is_null_or_empty() {
+            return Ok(None);
+        }
+        // OPC UA Part 4 5.7.2.2: the certificate must be the one the channel was opened to. Either
+        // byte string may carry the issuer chain after it (Part 6 6.2.6), so compare the leading
+        // certificates, not the byte strings.
+        let server_certificate = opcua_crypto::X509::from_byte_string(&response.server_certificate)
+            .inspect_err(|e| error!("Failed to parse server certificate: {e}"))?;
+        let channel_certificate =
+            opcua_crypto::X509::from_byte_string(&endpoint.server_certificate)
+                .inspect_err(|e| error!("Failed to parse channel certificate: {e}"))?;
+        if server_certificate.as_byte_string() != channel_certificate.as_byte_string() {
+            error!(
+                "Server certificate in CreateSession response does not match channel certificate"
+            );
+            return Err(Error::new(
+                StatusCode::BadCertificateInvalid,
+                "Server certificate in CreateSession response does not match channel certificate",
+            ));
+        }
+
+        // Don't validate against the certificate store, to avoid side-effects.
+        if security_policy == SecurityPolicy::None {
+            return Ok(Some(server_certificate));
+        }
+
+        // Validate server certificate against hostname and application_uri
+        let hostname = hostname_from_url(endpoint.endpoint_url.as_ref()).map_err(|e| {
+            Error::new(
+                StatusCode::BadUnexpectedError,
+                format!(
+                    "Failed to extract hostname from endpoint URL ({}): {e}",
+                    endpoint.endpoint_url
+                ),
+            )
+        })?;
+        let application_uri = endpoint.server.application_uri.as_ref();
+
+        let certificate_store = trace_write_lock!(certificate_store);
+        certificate_store
+            .validate_or_reject_application_instance_cert(
+                &server_certificate,
+                security_policy,
+                Some(&hostname),
+                Some(application_uri),
+            )
+            .inspect_err(|e| {
+                error!("Rejected server certificate in create session response: {e}");
+            })?;
+
+        Ok(Some(server_certificate))
     }
 }
 
@@ -371,6 +440,7 @@ impl ActivateSession {
         remote_cert: &Option<X509>,
         security_mode: MessageSecurityMode,
         channel_security_policy: SecurityPolicy,
+        certificate_store: &RwLock<CertificateStore>,
     ) -> Result<(ExtensionObject, SignatureData), Error> {
         let user_token_type = match &self.identity_token {
             IdentityToken::Anonymous => UserTokenType::Anonymous,
@@ -404,6 +474,44 @@ impl ActivateSession {
                 StatusCode::BadSecurityPolicyRejected,
                 format!("Unknown security policy {}", policy.security_policy_uri),
             ));
+        }
+
+        // A None secure channel does not authenticate the certificate returned by the peer.
+        // If that certificate will encrypt a username or issued token, validate it before using
+        // its public key so an on-path attacker cannot decrypt the credentials.
+        if channel_security_policy == SecurityPolicy::None
+            && security_policy != SecurityPolicy::None
+            && matches!(
+                self.identity_token,
+                IdentityToken::UserName(_, _) | IdentityToken::IssuedToken(_)
+            )
+        {
+            let server_certificate = remote_cert.as_ref().ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadCertificateInvalid,
+                    "Missing server certificate for encrypting user token",
+                )
+            })?;
+            let hostname = hostname_from_url(self.endpoint.endpoint_url.as_ref()).map_err(|e| {
+                Error::new(
+                    StatusCode::BadUnexpectedError,
+                    format!(
+                        "Failed to extract hostname from endpoint URL ({}): {e}",
+                        self.endpoint.endpoint_url
+                    ),
+                )
+            })?;
+            let certificate_store = trace_write_lock!(certificate_store);
+            certificate_store
+                .validate_or_reject_application_instance_cert(
+                    server_certificate,
+                    security_policy,
+                    Some(&hostname),
+                    Some(self.endpoint.server.application_uri.as_ref()),
+                )
+                .inspect_err(|e| {
+                    error!("Rejected server certificate used to encrypt user token: {e}");
+                })?;
         }
 
         match &self.identity_token {
@@ -449,8 +557,7 @@ impl ActivateSession {
                     security_policy,
                     &server_cert.as_byte_string(),
                     &ByteString::from(&nonce),
-                )
-                .map_err(|s| Error::new(s, "Failed to create token signature"))?;
+                )?;
 
                 // Create identity token
                 let identity_token = X509IdentityToken {
@@ -491,7 +598,7 @@ impl ActivateSession {
     async fn build_request(
         self,
         channel: &AsyncSecureChannel,
-    ) -> Result<ActivateSessionRequest, StatusCode> {
+    ) -> Result<ActivateSessionRequest, Error> {
         let (remote_cert, remote_nonce, security_policy, message_security_mode) = {
             let secure_channel = trace_read_lock!(channel.secure_channel);
             (
@@ -507,6 +614,7 @@ impl ActivateSession {
                 &remote_cert,
                 message_security_mode,
                 security_policy,
+                channel.certificate_store(),
             )
             .in_current_span()
             .await?;
@@ -515,18 +623,27 @@ impl ActivateSession {
             _ => {
                 let Some(client_pkey) = self.private_key else {
                     error!("Cannot create client signature - no pkey!");
-                    return Err(StatusCode::BadUnexpectedError);
+                    return Err(Error::new(
+                        StatusCode::BadUnexpectedError,
+                        "Cannot sign request, no private key provided",
+                    ));
                 };
 
                 let Some(server_cert) = remote_cert else {
                     error!("Cannot sign server certificate because server cert is null");
-                    return Err(StatusCode::BadUnexpectedError);
+                    return Err(Error::new(
+                        StatusCode::BadUnexpectedError,
+                        "Cannot sign request, missing server certificate",
+                    ));
                 };
 
                 let server_nonce = remote_nonce;
                 if server_nonce.is_null_or_empty() {
                     error!("Cannot sign server certificate because server nonce is empty");
-                    return Err(StatusCode::BadUnexpectedError);
+                    return Err(Error::new(
+                        StatusCode::BadUnexpectedError,
+                        "Cannot sign request, empty remote nonce",
+                    ));
                 }
 
                 let server_cert = server_cert.as_byte_string();
@@ -561,7 +678,7 @@ impl ActivateSession {
 impl UARequest for ActivateSession {
     type Out = ActivateSessionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, Error>
     where
         Self: 'a,
     {
@@ -582,6 +699,7 @@ impl UARequest for ActivateSession {
             tracing::debug!("activate_session success");
             // trace!("ActivateSessionResponse = {:#?}", response);
             process_service_result(&response.response_header)?;
+            channel.update_from_activated_session(&response.server_nonce)?;
             Ok(*response)
         } else {
             tracing::error!("activate_session failed");
@@ -637,7 +755,7 @@ impl CloseSession {
 impl UARequest for CloseSession {
     type Out = CloseSessionResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, Error>
     where
         Self: 'a,
     {
@@ -703,7 +821,7 @@ impl Cancel {
 impl UARequest for Cancel {
     type Out = CancelResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, Error>
     where
         Self: 'a,
     {
@@ -741,9 +859,9 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(NodeId)` - Success, session id
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub(crate) async fn create_session(&self) -> Result<NodeId, StatusCode> {
+    pub(crate) async fn create_session(&self) -> Result<NodeId, Error> {
         let response = CreateSession::new(self).send(&self.channel).await?;
 
         let session_id = {
@@ -761,9 +879,9 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(())` - Success
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub(crate) async fn activate_session(&self) -> Result<(), StatusCode> {
+    pub(crate) async fn activate_session(&self) -> Result<(), Error> {
         ActivateSession::new(self).send(&self.channel).await?;
         Ok(())
     }
@@ -771,7 +889,7 @@ impl Session {
     /// Close the session by sending a [`CloseSessionRequest`] to the server.
     ///
     /// This is not accessible by users, they must instead call `disconnect` to properly close the session.
-    pub(crate) async fn close_session(&self, delete_subscriptions: bool) -> Result<(), StatusCode> {
+    pub(crate) async fn close_session(&self, delete_subscriptions: bool) -> Result<(), Error> {
         CloseSession::new(self)
             .delete_subscriptions(delete_subscriptions)
             .send(&self.channel)
@@ -790,9 +908,9 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(u32)` - Success, number of cancelled requests
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub async fn cancel(&self, request_handle: IntegerId) -> Result<u32, StatusCode> {
+    pub async fn cancel(&self, request_handle: IntegerId) -> Result<u32, Error> {
         Ok(Cancel::new(request_handle, self)
             .send(&self.channel)
             .await?

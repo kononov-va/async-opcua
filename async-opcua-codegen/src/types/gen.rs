@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use convert_case::{Case, Casing};
 use proc_macro2::Span;
 use syn::{
-    parse_quote, parse_str, punctuated::Punctuated, FieldsNamed, File, Generics, Item, ItemEnum,
-    ItemMacro, ItemStruct, Lit, LitByte, Path, Token, Type, Visibility,
+    parse::Parser, parse_quote, parse_str, punctuated::Punctuated, Attribute, FieldsNamed, File,
+    Generics, Item, ItemEnum, ItemMacro, ItemStruct, Lit, Path, Token, Type, Visibility,
 };
 use tracing::warn;
 
@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     encoding_ids::EncodingIds,
-    loaders::{EnumReprType, EnumType, FieldType, StructureFieldType, StructuredType},
+    loaders::{EnumType, FieldType, StructureFieldType, StructuredType},
     ExternalType, LoadedType,
 };
 use quote::quote;
@@ -76,6 +76,8 @@ pub struct CodeGenItemConfig {
     pub enums_single_file: bool,
     pub structs_single_file: bool,
     pub node_ids_from_nodeset: bool,
+    pub extra_struct_attributes: Vec<String>,
+    pub extra_enum_attributes: Vec<String>,
 }
 
 struct ImportType {
@@ -197,6 +199,18 @@ impl CodeGenerator {
                 e.option || e.default_value.is_some() || e.values.iter().any(|v| v.value == 0)
             }
         }
+    }
+
+    fn parse_extra_attributes(attrs: &[String]) -> Result<Vec<Attribute>, CodeGenError> {
+        let mut parsed = Vec::new();
+        for attr in attrs {
+            let p = Attribute::parse_outer;
+            let mut parsed_attr = p.parse_str(attr).map_err(|e| {
+                CodeGenError::from(e).with_context(format!("Parsing attribute: {attr}"))
+            })?;
+            parsed.append(&mut parsed_attr);
+        }
+        Ok(parsed)
     }
 
     /// Generate types from the loaded input.
@@ -326,36 +340,7 @@ impl CodeGenerator {
 
         for field in &item.values {
             let (name, _) = safe_ident(&field.name);
-            let value = field.value;
-            let value_token: Lit = match item.typ {
-                EnumReprType::u8 => {
-                    let value: u8 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to u8, {value} is out of range"
-                        ))
-                    })?;
-                    parse_quote! { #value }
-                }
-                EnumReprType::i16 => {
-                    let value: i16 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to i16, {value} is out of range"
-                        ))
-                    })?;
-                    parse_quote! { #value }
-                }
-                EnumReprType::i32 => {
-                    let value: i32 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to i32, {value} is out of range"
-                        ))
-                    })?;
-                    parse_quote! { #value }
-                }
-                EnumReprType::i64 => {
-                    parse_quote! { #value }
-                }
-            };
+            let value_token: Lit = item.typ.render(field.value)?;
             let mut attrs = quote! {};
             if let Some(doc) = &field.documentation {
                 attrs.extend(quote! {
@@ -459,6 +444,9 @@ impl CodeGenerator {
         attrs.push(parse_quote! {
             #[repr(#ty)]
         });
+        attrs.extend(Self::parse_extra_attributes(
+            &self.config.extra_enum_attributes,
+        )?);
 
         for field in &item.values {
             let (name, renamed) = safe_ident(&field.name);
@@ -469,35 +457,7 @@ impl CodeGenerator {
                 value == 0
             };
 
-            let value_token = match item.typ {
-                EnumReprType::u8 => {
-                    let value: u8 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to u8, {value} is out of range"
-                        ))
-                    })?;
-                    Lit::Byte(LitByte::new(value, Span::call_site()))
-                }
-                EnumReprType::i16 => {
-                    let value: i16 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to i16, {value} is out of range"
-                        ))
-                    })?;
-                    parse_quote! { #value }
-                }
-                EnumReprType::i32 => {
-                    let value: i32 = value.try_into().map_err(|_| {
-                        CodeGenError::other(format!(
-                            "Unexpected error converting to i32, {value} is out of range"
-                        ))
-                    })?;
-                    parse_quote! { #value }
-                }
-                EnumReprType::i64 => {
-                    parse_quote! { #value }
-                }
-            };
+            let value_token = item.typ.render(field.value)?;
 
             let mut attrs = quote! {};
             if is_default {
@@ -597,6 +557,9 @@ impl CodeGenerator {
                 #[derive(Default)]
             });
         }
+        attrs.extend(Self::parse_extra_attributes(
+            &self.config.extra_struct_attributes,
+        )?);
 
         let mut impls = Vec::new();
         let (struct_ident, renamed) = safe_ident(&item.name);

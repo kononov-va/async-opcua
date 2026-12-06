@@ -8,6 +8,9 @@ license = "MPL-2.0"
 keywords = ["opcua", "opc", "ua"]
 categories = ["embedded", "network-programming"]
 edition = "2021"
+publish = false
+
+[lints]
 
 [dependencies]
 pico-args = "0.5"

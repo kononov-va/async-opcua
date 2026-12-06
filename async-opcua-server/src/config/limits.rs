@@ -346,9 +346,9 @@ mod tests {
     fn server_conf_limits_match_struct_field_names() {
         let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/server.conf");
         let content = fs::read_to_string(&conf_path).unwrap();
-        let full_config: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
+        let full_config: yaml_serde::Value = yaml_serde::from_str(&content).unwrap();
         let limits_value = full_config.get("limits").unwrap().clone();
-        let limits: Limits = serde_yaml::from_value(limits_value).unwrap();
+        let limits: Limits = yaml_serde::from_value(limits_value).unwrap();
 
         assert_eq!(
             limits,
@@ -368,8 +368,8 @@ mod tests {
                     max_subscriptions_per_session: 100,
                     max_pending_publish_requests: 20,
                     max_publish_requests_per_subscription: 4,
-                    min_sampling_interval_ms: 0.1,
-                    min_publishing_interval_ms: 0.1,
+                    min_sampling_interval_ms: 100.0,
+                    min_publishing_interval_ms: 100.0,
                     max_keep_alive_count: 30_000,
                     default_keep_alive_count: 10,
                     max_monitored_items_per_sub: 0,

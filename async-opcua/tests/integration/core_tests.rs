@@ -1,5 +1,8 @@
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -8,10 +11,10 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use log::debug;
 use opcua::{
-    client::IdentityToken,
+    client::{ClientBuilder, IdentityToken},
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
-    crypto::SecurityPolicy,
+    crypto::{CertificateStore, SecurityPolicy, Thumbprint, X509},
     types::{
         ApplicationType, DecodingOptions, MessageSecurityMode, NodeId, ReadValueId, StatusCode,
         TimestampsToReturn, VariableId, Variant,
@@ -19,13 +22,17 @@ use opcua::{
 };
 use opcua_client::IssuedTokenWrapper;
 use opcua_server::{
-    authenticator::{issued_token_security_policy, AuthManager, UserToken},
-    ServerEndpoint,
+    authenticator::{
+        issued_token_security_policy, user_pass_security_policy_id, AuthManager, Password,
+        UserToken,
+    },
+    ServerBuilder, ServerEndpoint,
 };
 use opcua_types::{ByteString, Error, UAString, UserTokenPolicy, UserTokenType};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
+    sync::Notify,
 };
 use tokio_util::codec::Decoder;
 
@@ -89,6 +96,40 @@ async fn hello_timeout() {
         }
     }
     debug!("Test passed, closing server");
+}
+
+#[tokio::test]
+async fn disconnect_interrupts_an_unanswered_hello() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("opc.tcp://{}/", listener.local_addr().unwrap());
+
+        let mut client = ClientBuilder::new()
+            .application_name("Disconnect test")
+            .application_uri("urn:opcua:disconnect-test")
+            .create_sample_keypair(false)
+            .client()
+            .unwrap();
+
+        let (session, driver) = client
+            .connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)
+            .unwrap();
+
+        let running = driver.spawn();
+        let (mut socket, _) = listener.accept().await.unwrap();
+
+        let mut message_header = [0; 4];
+        socket.read_exact(&mut message_header).await.unwrap();
+        assert_eq!(&message_header, b"HELF");
+
+        session.disconnect().await.unwrap();
+        assert_eq!(running.await.unwrap(), StatusCode::Good);
+
+        let mut hello_tail = Vec::new();
+        socket.read_to_end(&mut hello_tail).await.unwrap();
+    })
+    .await
+    .expect("disconnect must shut down the driver without a server acknowledgement");
 }
 
 #[tokio::test]
@@ -224,6 +265,169 @@ async fn connect_basic128rsa15_with_username_password() {
 }
 
 #[tokio::test]
+async fn connect_basic256sha256_with_username_password() {
+    conn_test(
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+        client_user_token(),
+    )
+    .await;
+}
+
+struct EncryptingUserAuthenticator {
+    authentication_count: Arc<AtomicUsize>,
+    authentication_received: Arc<Notify>,
+}
+
+#[async_trait]
+impl AuthManager for EncryptingUserAuthenticator {
+    async fn authenticate_username_identity_token(
+        &self,
+        _endpoint: &ServerEndpoint,
+        username: &str,
+        password: &Password,
+    ) -> Result<UserToken, Error> {
+        self.authentication_count.fetch_add(1, Ordering::SeqCst);
+        self.authentication_received.notify_one();
+        if username == "test-user" && password.get() == "test-password" {
+            Ok(UserToken(username.to_owned()))
+        } else {
+            Err(Error::new(
+                StatusCode::BadIdentityTokenRejected,
+                "Invalid test credentials",
+            ))
+        }
+    }
+
+    fn user_token_policies(&self, endpoint: &ServerEndpoint) -> Vec<UserTokenPolicy> {
+        if endpoint.path != "/encrypted_user" {
+            return vec![];
+        }
+
+        vec![UserTokenPolicy {
+            policy_id: user_pass_security_policy_id(endpoint),
+            token_type: UserTokenType::UserName,
+            issued_token_type: UAString::null(),
+            issuer_endpoint_url: UAString::null(),
+            security_policy_uri: SecurityPolicy::Basic256Sha256.to_uri().into(),
+        }]
+    }
+}
+
+fn encrypted_user_token_server(authenticator: Arc<EncryptingUserAuthenticator>) -> ServerBuilder {
+    let user_token_ids = [CLIENT_USERPASS_ID];
+    let mut server = test_server().add_endpoint(
+        "encrypted_user",
+        (
+            "/encrypted_user",
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            &user_token_ids as &[&str],
+        ),
+    );
+    server
+        .config_mut()
+        .endpoints
+        .get_mut("encrypted_user")
+        .unwrap()
+        .password_security_policy = Some(SecurityPolicy::Basic256Sha256.to_string());
+    server.with_authenticator(authenticator)
+}
+
+fn reset_client_certificate_store(tester: &Tester) -> (std::path::PathBuf, std::path::PathBuf) {
+    let pki_directory = std::path::PathBuf::from(format!("pki-client/{}", tester.test_id));
+    let trusted_directory = pki_directory.join("trusted");
+    let rejected_directory = pki_directory.join("rejected");
+    for directory in [&trusted_directory, &rejected_directory] {
+        if directory.exists() {
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    (trusted_directory, rejected_directory)
+}
+
+#[tokio::test]
+async fn encrypted_username_token_over_none_validates_server_certificate() {
+    let authentication_count = Arc::new(AtomicUsize::new(0));
+    let authentication_received = Arc::new(Notify::new());
+    let authenticator = Arc::new(EncryptingUserAuthenticator {
+        authentication_count: authentication_count.clone(),
+        authentication_received: authentication_received.clone(),
+    });
+    let server = encrypted_user_token_server(authenticator);
+    let client = crate::utils::default_client(0, true)
+        .trust_server_certs(false)
+        .session_retry_limit(0);
+    let mut tester = Tester::new_custom_client(server, client).await;
+    reset_client_certificate_store(&tester);
+    let (_session, event_loop) = tester
+        .connect_path(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::UserName("test-user".into(), "test-password".into()),
+            "encrypted_user",
+        )
+        .await
+        .unwrap();
+
+    let event_loop = event_loop.spawn();
+    tokio::select! {
+        result = event_loop => {
+            assert_eq!(result.unwrap(), StatusCode::BadCertificateUntrusted);
+            assert_eq!(authentication_count.load(Ordering::SeqCst), 0);
+        }
+        _ = authentication_received.notified() => {
+            panic!("server received the username token before its certificate was validated");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("session did not fail for an untrusted server certificate");
+        }
+    }
+
+    let authentication_count = Arc::new(AtomicUsize::new(0));
+    let authentication_received = Arc::new(Notify::new());
+    let authenticator = Arc::new(EncryptingUserAuthenticator {
+        authentication_count: authentication_count.clone(),
+        authentication_received,
+    });
+    let server = encrypted_user_token_server(authenticator);
+    let client = crate::utils::default_client(0, true).trust_server_certs(false);
+    let mut tester = Tester::new_custom_client(server, client).await;
+    let (trusted_directory, _) = reset_client_certificate_store(&tester);
+    let server_certificate = X509::from_der(&std::fs::read("certs/server/cert.der").unwrap())
+        .expect("test server certificate should be valid DER");
+    std::fs::copy(
+        "certs/server/cert.der",
+        trusted_directory.join(CertificateStore::cert_file_name(&server_certificate)),
+    )
+    .unwrap();
+
+    let (session, event_loop) = tester
+        .connect_path(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::UserName("test-user".into(), "test-password".into()),
+            "encrypted_user",
+        )
+        .await
+        .unwrap();
+    let event_loop = event_loop.spawn();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), session.wait_for_connection())
+            .await
+            .unwrap(),
+        "trusted server certificate should allow the session to connect"
+    );
+    assert_eq!(authentication_count.load(Ordering::SeqCst), 1);
+    session.disconnect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), event_loop)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn connect_basic128rsa15_with_x509_token() {
     conn_test(
         SecurityPolicy::Basic128Rsa15,
@@ -248,6 +452,153 @@ async fn connect_basic128rsa_15_with_invalid_token() {
     assert_eq!(res, StatusCode::BadIdentityTokenRejected);
 }
 
+/// Offers X509 user tokens on `/x509_token_policy` with the given `securityPolicyUri`.
+struct X509TokenPolicyAuthenticator {
+    security_policy_uri: UAString,
+}
+
+#[async_trait]
+impl AuthManager for X509TokenPolicyAuthenticator {
+    async fn authenticate_x509_identity_token(
+        &self,
+        _endpoint: &ServerEndpoint,
+        _signing_thumbprint: &Thumbprint,
+    ) -> Result<UserToken, Error> {
+        Ok(UserToken("x509".into()))
+    }
+
+    fn user_token_policies(&self, endpoint: &ServerEndpoint) -> Vec<UserTokenPolicy> {
+        if endpoint.path != "/x509_token_policy" {
+            return vec![];
+        }
+
+        vec![UserTokenPolicy {
+            policy_id: "x509".into(),
+            token_type: UserTokenType::Certificate,
+            issued_token_type: UAString::null(),
+            issuer_endpoint_url: UAString::null(),
+            security_policy_uri: self.security_policy_uri.clone(),
+        }]
+    }
+}
+
+/// Activates a session on a Basic256Sha256 endpoint whose X509 user token policy has
+/// `advertised_policy_uri`, with a user token signature created with `signing_policy`.
+async fn x509_token_policy_test(
+    advertised_policy_uri: UAString,
+    signing_policy: SecurityPolicy,
+) -> Result<(), StatusCode> {
+    let server = test_server()
+        .add_endpoint(
+            "x509_token_policy",
+            (
+                "/x509_token_policy",
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::SignAndEncrypt,
+                &[] as &[&str],
+            ),
+        )
+        .with_authenticator(Arc::new(X509TokenPolicyAuthenticator {
+            security_policy_uri: advertised_policy_uri,
+        }));
+    let mut tester = Tester::new(server, true).await;
+    let mut endpoint = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.endpoint_url.as_ref().ends_with("/x509_token_policy"))
+        .unwrap();
+    // The client signs the token with the security policy of its copy of the user token policy.
+    // It would sign with no security policy for a null or empty uri, where a client that
+    // follows Part 4, 7.41 signs with the endpoint security policy.
+    for policy in endpoint.user_identity_tokens.iter_mut().flatten() {
+        policy.security_policy_uri = signing_policy.to_uri().into();
+    }
+
+    let (session, event_loop) = tester
+        .client
+        .connect_to_endpoint_directly(endpoint, client_x509_token().unwrap())
+        .unwrap();
+    let event_loop = event_loop.spawn();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            true = session.wait_for_connection() => Ok(()),
+            status = event_loop => Err(status.unwrap()),
+        }
+    })
+    .await
+    .expect("session was neither activated nor rejected")
+}
+
+/// The security policy of the SecureChannel is used if the `securityPolicyUri` of the
+/// user token policy is null or empty (Part 4, 7.41).
+#[tokio::test]
+async fn x509_token_with_null_policy_uri_uses_the_endpoint_policy() {
+    x509_token_policy_test(UAString::null(), SecurityPolicy::Basic256Sha256)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn x509_token_with_empty_policy_uri_uses_the_endpoint_policy() {
+    x509_token_policy_test(UAString::from(""), SecurityPolicy::Basic256Sha256)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn x509_token_with_null_policy_uri_rejects_another_policy() {
+    let res = x509_token_policy_test(UAString::null(), SecurityPolicy::Aes256Sha256RsaPss).await;
+    assert_eq!(res, Err(StatusCode::BadSecurityChecksFailed));
+}
+
+#[tokio::test]
+async fn x509_token_with_explicit_policy_uri_uses_that_policy() {
+    let policy_uri = SecurityPolicy::Aes256Sha256RsaPss.to_uri();
+    x509_token_policy_test(policy_uri.into(), SecurityPolicy::Aes256Sha256RsaPss)
+        .await
+        .unwrap();
+}
+
+/// A server may send its certificate followed by the certificates that issued it (Part 6, 6.2.6),
+/// and send the chain in one place but not in the other: in the endpoint description, but only its
+/// own certificate in the CreateSession response. Part 4, 5.7.2.2 asks the client to check that
+/// the CreateSession certificate is the one the channel was opened to, which it is.
+#[tokio::test]
+async fn connect_when_the_endpoint_certificate_carries_a_chain() {
+    let mut tester = Tester::new_default_server(true).await;
+    let mut endpoint = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.to_uri()
+                && e.security_mode == MessageSecurityMode::SignAndEncrypt
+        })
+        .unwrap();
+    let mut chain = endpoint.server_certificate.as_ref().to_vec();
+    chain.extend_from_slice(&std::fs::read("certs/client/cert.der").unwrap());
+    endpoint.server_certificate = ByteString::from(chain);
+
+    let (session, handle) = tester
+        .client
+        .connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)
+        .unwrap();
+    let _h = handle.spawn();
+
+    let connected = tokio::time::timeout(Duration::from_secs(20), session.wait_for_connection())
+        .await
+        .unwrap();
+    assert!(
+        connected,
+        "the CreateSession certificate is the leading certificate of the endpoint's chain"
+    );
+}
+
 #[tokio::test]
 async fn find_servers() {
     let tester = Tester::new_default_server(true).await;
@@ -265,6 +616,45 @@ async fn find_servers() {
     assert_eq!(s.application_name.text.as_ref(), "integration_server");
     assert_eq!(s.application_uri.as_ref(), "urn:integration_server");
     assert_eq!(s.product_uri.as_ref(), "urn:integration_server Testkit");
+}
+
+/// The server is configured with a host name. A client that dials the server by its IP address
+/// gets endpoint URLs and discovery URLs that name that IP address (OPC UA Part 4, 5.4.2 and
+/// 5.4.4).
+#[tokio::test]
+async fn discovery_urls_name_the_host_the_client_dialled() {
+    let tester = Tester::new_default_server(true).await;
+    let dialled = format!("opc.tcp://{}", tester.addr);
+    assert_ne!(tester.addr.ip().to_string(), hostname());
+
+    let endpoints = tester
+        .client
+        .get_server_endpoints_from_url(format!("{dialled}/"))
+        .await
+        .unwrap();
+    assert!(!endpoints.is_empty());
+    for e in &endpoints {
+        assert!(
+            e.endpoint_url.as_ref().starts_with(&dialled),
+            "{}",
+            e.endpoint_url
+        );
+        for u in e.server.discovery_urls.as_ref().unwrap() {
+            assert!(u.as_ref().starts_with(&dialled), "{u}");
+        }
+    }
+
+    let servers = tester
+        .client
+        .find_servers(format!("{dialled}/"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(servers.len(), 1);
+    let discovery_urls = servers[0].discovery_urls.as_ref().unwrap();
+    assert!(!discovery_urls.is_empty());
+    for u in discovery_urls {
+        assert!(u.as_ref().starts_with(&dialled), "{u}");
+    }
 }
 
 #[tokio::test]
@@ -388,7 +778,7 @@ async fn recoverable_error_test_server() {
         .read(&ids, TimestampsToReturn::Both, 0.0)
         .await
         .unwrap_err();
-    assert_eq!(res, StatusCode::BadDecodingError);
+    assert_eq!(res.status(), StatusCode::BadDecodingError);
 
     session
         .read(

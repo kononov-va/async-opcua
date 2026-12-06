@@ -3,6 +3,9 @@ name = "async-opcua-event-client"
 version = "0.13.0"
 authors = ["Adam Lock <locka99@gmail.com>"]
 edition = "2021"
+publish = false
+
+[lints]
 
 [dependencies]
 pico-args = "0.5"

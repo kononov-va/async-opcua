@@ -124,33 +124,45 @@ use super::IdentityToken;
 
 /// Process the service result, i.e. where the request "succeeded" but the response
 /// contains a failure status code.
-pub(crate) fn process_service_result(response_header: &ResponseHeader) -> Result<(), StatusCode> {
+pub(crate) fn process_service_result(response_header: &ResponseHeader) -> Result<(), Error> {
     if response_header.service_result.is_bad() {
         info!(
             "Received a bad service result {} from the request",
             response_header.service_result
         );
-        Err(response_header.service_result)
+        Err(Error::new(
+            response_header.service_result,
+            "Received a bad service result from the server",
+        ))
     } else {
         Ok(())
     }
 }
 
-pub(crate) fn process_unexpected_response(response: ResponseMessage) -> StatusCode {
+pub(crate) fn process_unexpected_response(response: ResponseMessage) -> Error {
     match response {
         ResponseMessage::ServiceFault(service_fault) => {
             error!(
                 "Received a service fault of {} for the request",
                 service_fault.response_header.service_result
             );
-            service_fault.response_header.service_result
+            Error::new(
+                service_fault.response_header.service_result,
+                "Request returned ServiceFault",
+            )
         }
         _ => {
             error!(
                 "Received an unexpected response to the request: {}",
                 response.type_name()
             );
-            StatusCode::BadUnknownResponse
+            Error::new(
+                StatusCode::BadUnknownResponse,
+                format!(
+                    "Received an unexpected response to the request: {}",
+                    response.type_name()
+                ),
+            )
         }
     }
 }
@@ -160,6 +172,15 @@ pub(super) enum SessionState {
     Disconnected,
     Connected,
     Connecting,
+    /// The event loop has ended, so the state will never change again.
+    Terminated,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseRequest {
+    None,
+    Disconnect,
+    GuardDropped,
 }
 
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
@@ -192,6 +213,7 @@ pub struct Session {
     pub(super) trigger_publish_tx: tokio::sync::watch::Sender<Instant>,
     pub(super) session_nonce_length: usize,
     decoding_options: DecodingOptions,
+    close_tx: tokio::sync::watch::Sender<CloseRequest>,
 }
 
 impl Session {
@@ -211,6 +233,7 @@ impl Session {
         let (state_watch_tx, state_watch_rx) =
             tokio::sync::watch::channel(SessionState::Disconnected);
         let (trigger_publish_tx, trigger_publish_rx) = tokio::sync::watch::channel(Instant::now());
+        let (close_tx, close_rx) = tokio::sync::watch::channel(CloseRequest::None);
 
         let session = Arc::new(Session {
             channel,
@@ -236,6 +259,7 @@ impl Session {
             trigger_publish_tx,
             session_nonce_length: config.session_nonce_length,
             decoding_options,
+            close_tx,
         });
 
         (
@@ -244,6 +268,7 @@ impl Session {
                 session,
                 session_retry_policy,
                 trigger_publish_rx,
+                close_rx,
                 config.keep_alive_interval,
                 config.max_failed_keep_alive_count,
                 connector,
@@ -267,16 +292,22 @@ impl Session {
     }
 
     /// Wait for the session to be in either a connected or disconnected state.
+    ///
+    /// Also stops waiting if the event loop ends, since the state can't change after that. That
+    /// counts as disconnected: waiting for a connection gives `false`, waiting for a
+    /// disconnect gives `true`.
     async fn wait_for_state(&self, connected: bool) -> bool {
         let mut rx = self.state_watch_rx.clone();
 
         let res = rx
             .wait_for(|s| {
-                connected && matches!(*s, SessionState::Connected)
+                matches!(*s, SessionState::Terminated)
+                    || connected && matches!(*s, SessionState::Connected)
                     || !connected && matches!(*s, SessionState::Disconnected)
             })
             .await
-            .is_ok();
+            .map(|s| !matches!(*s, SessionState::Terminated) || !connected)
+            .unwrap_or(false);
 
         // Compiler limitation
         res
@@ -295,9 +326,20 @@ impl Session {
 
     /// Convenience method to wait for a connection to the server.
     ///
-    /// You should also monitor the session event loop. If it ends, this method will never return.
+    /// Returns `true` once the session is connected, or `false` if the event loop ends first, for
+    /// example when it runs out of retries or the session is closed. The reason is in the status
+    /// returned by [`SessionEventLoop::run`], or in the error from the [`SessionEventLoop::enter`]
+    /// stream.
     pub async fn wait_for_connection(&self) -> bool {
         self.wait_for_state(true).await
+    }
+
+    /// Returns a [`SessionDropGuard`] that will initiate a graceful disconnect
+    /// when dropped. Useful for RAII-style session lifetimes.
+    pub fn close_on_drop(self: &Arc<Self>) -> SessionDropGuard {
+        SessionDropGuard {
+            session: self.clone(),
+        }
     }
 
     /// Disable automatic reconnects.
@@ -314,41 +356,73 @@ impl Session {
     }
 
     /// Inner method for disconnect. [`Session::disconnect`] and [`Session::disconnect_without_delete_subscriptions`]
-    /// are shortands for this with `delete_subscriptions` set to `false` and `true` respectively, and
+    /// are shorthands for this with `delete_subscriptions` set to `true` and `false` respectively, and
     /// `disable_reconnect` set to `true`.
     pub async fn disconnect_inner(
         &self,
         delete_subscriptions: bool,
         disable_reconnect: bool,
-    ) -> Result<(), StatusCode> {
-        if disable_reconnect {
-            self.should_reconnect.store(false, Ordering::Relaxed);
+    ) -> Result<(), Error> {
+        if !disable_reconnect {
+            let result = self.close_connection(delete_subscriptions).await;
+            self.wait_for_state(false).await;
+            return result;
         }
-        let mut res = Ok(());
-        if let Err(e) = self.close_session(delete_subscriptions).await {
-            res = Err(e);
-            session_warn!(
-                self,
-                "Failed to close session, channel will be closed anyway: {e}"
-            );
+
+        self.disable_reconnects();
+        self.close_tx.send_if_modified(|request| {
+            if *request != CloseRequest::None {
+                return false;
+            }
+
+            *request = CloseRequest::Disconnect;
+            true
+        });
+
+        if self.close_tx.is_closed() {
+            return Ok(());
         }
-        self.channel.close_channel().await;
 
-        self.wait_for_state(false).await;
+        // Connection setup may finish as the driver receives the close request.
+        let close = async {
+            if !self.wait_for_connection().await {
+                return Ok(());
+            }
 
-        res
+            self.close_connection(delete_subscriptions).await
+        };
+
+        let result = tokio::select! {
+            biased;
+            result = close => result,
+            _ = self.close_tx.closed() => return Ok(()),
+        };
+
+        self.close_tx.closed().await;
+        result
     }
 
-    /// Disconnect from the server and wait until disconnected.
-    /// This will set the `should_reconnect` flag to false on the session, indicating
-    /// that it should not attempt to reconnect to the server. You may clear this flag
-    /// yourself to
-    pub async fn disconnect(&self) -> Result<(), StatusCode> {
+    async fn close_connection(&self, delete_subscriptions: bool) -> Result<(), Error> {
+        let result = self.close_session(delete_subscriptions).await;
+        if let Err(error) = &result {
+            session_warn!(
+                self,
+                "Failed to close session, channel will be closed anyway: {error}"
+            );
+        }
+
+        self.channel.close_channel().await;
+        result
+    }
+
+    /// Stop connection attempts or close the active session, then wait for the event loop to finish.
+    /// The session event loop must continue being polled while this method waits.
+    pub async fn disconnect(&self) -> Result<(), Error> {
         self.disconnect_inner(true, true).await
     }
 
     /// Disconnect the server without deleting subscriptions, then wait until disconnected.
-    pub async fn disconnect_without_delete_subscriptions(&self) -> Result<(), StatusCode> {
+    pub async fn disconnect_without_delete_subscriptions(&self) -> Result<(), Error> {
         self.disconnect_inner(false, true).await
     }
 
@@ -425,10 +499,7 @@ impl Session {
                 TimestampsToReturn::Neither,
                 0.0,
             )
-            .await
-            .map_err(|status_code| {
-                Error::new(status_code, "Reading Server namespace array failed")
-            })?;
+            .await?;
         if let Some(Variant::Array(array)) = &result[0].value {
             let map = NamespaceMap::new_from_variant_array(&array.values)
                 .map_err(|e| Error::new(StatusCode::Bad, e))?;
@@ -460,10 +531,39 @@ impl Session {
                 StatusCode::BadNoMatch,
                 format!(
                     "Url {} not found in namespace array. Namspace array is {:?}",
-                    url, &map
+                    url, map
                 ),
             )
         })?;
         Ok(idx)
+    }
+}
+
+/// RAII guard that initiates a graceful disconnect when dropped.
+///
+/// Obtained via [`Session::close_on_drop`]. Implements [`std::ops::Deref`] to `Session`
+/// so all session methods are accessible directly.
+#[must_use = "SessionDropGuard disconnects on drop; assign it to a variable to control lifetime"]
+pub struct SessionDropGuard {
+    session: Arc<Session>,
+}
+
+impl SessionDropGuard {
+    /// Returns a clone of the underlying `Arc<Session>`.
+    pub fn arc(&self) -> Arc<Session> {
+        self.session.clone()
+    }
+}
+
+impl std::ops::Deref for SessionDropGuard {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl Drop for SessionDropGuard {
+    fn drop(&mut self) {
+        let _ = self.session.close_tx.send(CloseRequest::GuardDropped);
     }
 }

@@ -46,6 +46,23 @@ impl InMemoryNodeManagerImplBuilder for CoreNodeManagerBuilder {
             address_space.import_node_set(&CoreNamespace, type_tree.namespaces_mut());
         }
 
+        // Part 5, 6.3.2: omit optional limits the server does not determine.
+        for id in [
+            VariableId::Server_ServerCapabilities_MaxSubscriptions,
+            VariableId::Server_ServerCapabilities_MaxMonitoredItems,
+            VariableId::Server_ServerCapabilities_MaxSelectClauseParameters,
+            VariableId::Server_ServerCapabilities_MaxWhereClauseParameters,
+        ] {
+            address_space.delete(&id.into(), true);
+        }
+        let subscriptions = &context.info.config.limits.subscriptions;
+        if subscriptions.max_monitored_items_per_sub == 0 {
+            address_space.delete(
+                &VariableId::Server_ServerCapabilities_MaxMonitoredItemsPerSubscription.into(),
+                true,
+            );
+        }
+
         CoreNodeManagerImpl::new(context.node_managers.clone(), context.status.clone())
     }
 }
@@ -306,6 +323,7 @@ impl CoreNodeManagerImpl {
 
         let limits = &context.info.config.limits;
         let hist_cap = &context.info.capabilities.history;
+        let as_limit = |limit: usize| Variant::UInt32(u32::try_from(limit).unwrap_or(u32::MAX));
 
         let v: Variant = match var_id {
             VariableId::Server_ServerCapabilities_MaxArrayLength => {
@@ -327,7 +345,7 @@ impl CoreNodeManagerImpl {
                 (limits.max_string_length as u32).into()
             }
             VariableId::Server_ServerCapabilities_MinSupportedSampleRate => {
-                (limits.subscriptions.min_sampling_interval_ms as u32).into()
+                limits.subscriptions.min_sampling_interval_ms.into()
             }
             VariableId::Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall => {
                 (limits.operational.max_monitored_items_per_call as u32).into()
@@ -367,6 +385,20 @@ impl CoreNodeManagerImpl {
             }
             VariableId::Server_ServerCapabilities_ServerProfileArray => {
                 context.info.capabilities.profiles.clone().into()
+            }
+            VariableId::Server_ServerCapabilities_LocaleIdArray => {
+                context.info.config.locale_ids.clone().into()
+            }
+            VariableId::Server_ServerDiagnostics_EnabledFlag => context.info.diagnostics.enabled.into(),
+            VariableId::Server_ServerCapabilities_MaxSessions => as_limit(limits.max_sessions),
+            VariableId::Server_ServerCapabilities_MaxSubscriptionsPerSession => {
+                as_limit(limits.subscriptions.max_subscriptions_per_session)
+            }
+            VariableId::Server_ServerCapabilities_MaxMonitoredItemsPerSubscription => {
+                as_limit(limits.subscriptions.max_monitored_items_per_sub)
+            }
+            VariableId::Server_ServerCapabilities_MaxMonitoredItemsQueueSize => {
+                as_limit(limits.subscriptions.max_monitored_item_queue_size.max(1))
             }
 
             // History capabilities
@@ -461,7 +493,7 @@ impl CoreNodeManagerImpl {
             VariableId::Server_ServerStatus_SecondsTillShutdown => {
                 match self.status.seconds_till_shutdown() {
                     Some(x) => x.into(),
-                    None => Variant::Empty
+                    None => 0u32.into()
                 }
             }
             VariableId::Server_ServerStatus_ShutdownReason => {
@@ -472,6 +504,17 @@ impl CoreNodeManagerImpl {
             }
             VariableId::Server_ServerStatus_State => {
                 (self.status.state() as i32).into()
+            }
+
+            VariableId::Server_ServerArray => {
+                // Per OPC UA Part 5 (OPC 10000-5) 6.3.1, the ServerArray is a Mandatory
+                // String[] whose index 0 "shall be identical to" the server's
+                // ApplicationUri. Serving it from the static node (DataValue::null())
+                // makes spec-conformant clients reject the value with BadTypeMismatch.
+                // `ServerInfo::servers` is seeded with the application URI in
+                // `Server::new_from_builder`, mirroring how `Server_NamespaceArray`
+                // (whose index 1 is the same URI) is served below.
+                context.info.servers.clone().into()
             }
 
             VariableId::Server_NamespaceArray => {

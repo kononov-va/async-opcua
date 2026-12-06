@@ -17,12 +17,40 @@ use tracing::{error, info, trace, warn};
 type ChronoUtc = DateTime<Utc>;
 
 use rsa::pkcs1v15;
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use x509_cert::{
     self as x509,
     der::asn1::{Ia5String, OctetString},
     ext::pkix::name::GeneralName,
 };
+
+/// Certificate builder profile for self-signed application instance certificates.
+///
+/// The issuer is the same as the subject, and the profile adds no extensions of
+/// its own. All extensions are added explicitly in `X509::create_from_pkey`, as
+/// required by OPC UA Part 6, 6.2.2.
+struct SelfSignedProfile {
+    subject: x509::name::Name,
+}
+
+impl x509::builder::profile::BuilderProfile for SelfSignedProfile {
+    fn get_issuer(&self, subject: &x509::name::Name) -> x509::name::Name {
+        subject.clone()
+    }
+
+    fn get_subject(&self) -> x509::name::Name {
+        self.subject.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _issuer_spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _tbs: &x509::certificate::TbsCertificate,
+    ) -> x509::builder::Result<Vec<x509::ext::Extension>> {
+        Ok(Vec::new())
+    }
+}
 
 use x509::builder::Error as BuilderError;
 use x509::ext::pkix::name as xname;
@@ -411,19 +439,30 @@ impl X509 {
         use x509::der;
 
         let mut reader = der::PemReader::new(data)?;
-        let val = x509::certificate::Certificate::decode(&mut reader)?;
-        let valf = reader.finish(val)?;
-        Ok(X509 { value: valf })
+        let value = x509::certificate::Certificate::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(X509 { value })
 
         //keep certificate chain for another story
         //let r = x509::certificate::Certificate::load_pem_chain(data);
     }
 
-    /// Load an X509 certificate from a der file.
+    /// Load an X509 certificate from a der file, or from the head of a certificate chain.
+    ///
+    /// OPC UA Part 6 lets an `ApplicationInstanceCertificate` carry a chain: the certificate
+    /// itself, followed by the ones that issued it. A server whose certificate is signed by a CA
+    /// rather than by itself normally sends the whole chain, so demanding that the byte string hold
+    /// exactly one certificate rejects it. Siemens WinCC Unified sends two, its server certificate
+    /// and the project CA behind it, and every endpoint it advertises is unusable without this.
+    ///
+    /// `Certificate::from_der` treats anything after the first certificate as trailing garbage and
+    /// fails. The certificate the protocol is about is the first one, so decode that and leave the
+    /// rest, which is what the .NET and Java stacks do.
     pub fn from_der(data: &[u8]) -> Result<Self, X509Error> {
-        use x509::der::Decode;
+        use x509::der::{Decode, SliceReader};
 
-        let val = x509::certificate::Certificate::from_der(data)?;
+        let mut reader = SliceReader::new(data)?;
+        let val = x509::certificate::Certificate::decode(&mut reader)?;
         Ok(X509 { value: val })
     }
 
@@ -494,7 +533,7 @@ impl X509 {
 
     fn create_from_pkey(pkey: &PrivateKey, x509_data: &X509Data) -> Result<Self, BuilderError> {
         use std::time::Duration;
-        use x509_cert::builder::{CertificateBuilder, Profile};
+        use x509_cert::builder::CertificateBuilder;
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
         use x509_cert::time::Validity;
@@ -532,11 +571,6 @@ impl X509 {
             subject = Name::from_str(&issuer)?;
         }
 
-        // Issuer and subject shall be the same for self-signed cert
-        let profile = Profile::Manual {
-            issuer: Some(subject.clone()),
-        };
-
         // Generate a SKI, and set it as the AKI for the certificate according to Part 6, 6.2.2
         // Generation is as suggested in RFC3280, 4.2.1.2. A 160-bit SHA-1 hash of the public key bitstring.
         use sha1::Digest;
@@ -550,12 +584,12 @@ impl X509 {
         let ski = hasher.finalize();
 
         let mut builder = CertificateBuilder::new(
-            profile,
+            SelfSignedProfile {
+                subject: subject.clone(),
+            },
             serial_number.clone(),
             validity,
-            subject.clone(),
             pub_key,
-            &signing_key,
         )?;
 
         builder.add_extension(&x509::ext::pkix::SubjectKeyIdentifier(
@@ -599,7 +633,7 @@ impl X509 {
         }
 
         use x509_cert::builder::Builder;
-        let built = builder.build()?;
+        let built = builder.build(&signing_key)?;
 
         Ok(X509 { value: built })
     }
@@ -632,8 +666,8 @@ impl X509 {
 
         let r = RsaPublicKey::try_from(
             self.value
-                .tbs_certificate
-                .subject_public_key_info
+                .tbs_certificate()
+                .subject_public_key_info()
                 .owned_to_ref(),
         );
         match r {
@@ -651,21 +685,20 @@ impl X509 {
         }
     }
 
+    /// Returns the first subject entry with the given OID, formatted as e.g. "CN=foo".
     fn get_subject_entry(&self, nid: const_oid::ObjectIdentifier) -> Result<String, X509Error> {
-        for dn in self.value.tbs_certificate.subject.0.iter() {
-            for tv in dn.0.iter() {
-                if tv.oid == nid {
-                    return Ok(tv.to_string());
-                }
-            }
-        }
-
-        Err(X509Error)
+        self.value
+            .tbs_certificate()
+            .subject()
+            .iter()
+            .find(|tv| tv.oid == nid)
+            .map(|tv| tv.to_string())
+            .ok_or(X509Error)
     }
 
     /// Produces a subject name string such as "CN=foo/C=IE"
     pub fn subject_name(&self) -> String {
-        let r = self.value.tbs_certificate.subject.to_string();
+        let r = self.value.tbs_certificate().subject().to_string();
         r.replace(";", "/")
     }
 
@@ -676,18 +709,26 @@ impl X509 {
 
     /// Tests if the certificate is valid for the supplied time using the not before and not
     /// after values on the cert.
-    pub fn is_time_valid(&self, now: &DateTime<Utc>) -> Result<(), StatusCode> {
+    pub fn is_time_valid(&self, now: &DateTime<Utc>) -> Result<(), Error> {
         // Issuer time
         let not_before = self.not_before();
         if let Ok(not_before) = not_before {
             if now.lt(&not_before) {
                 error!("Certificate < before date)");
-                return Err(StatusCode::BadCertificateTimeInvalid);
+                return Err(Error::new(
+                    StatusCode::BadCertificateTimeInvalid,
+                    format!(
+                        "Certificate not yet valid (valid from {not_before}, current time {now})",
+                    ),
+                ));
             }
         } else {
             // No before time
             error!("Certificate has no before date");
-            return Err(StatusCode::BadCertificateInvalid);
+            return Err(Error::new(
+                StatusCode::BadCertificateInvalid,
+                "Certificate has no not_before date",
+            ));
         }
 
         // Expiration time
@@ -695,12 +736,18 @@ impl X509 {
         if let Ok(not_after) = not_after {
             if now.gt(&not_after) {
                 error!("Certificate has expired (> after date)");
-                return Err(StatusCode::BadCertificateTimeInvalid);
+                return Err(Error::new(
+                    StatusCode::BadCertificateTimeInvalid,
+                    format!("Certificate has expired (valid to {not_after}, current time {now})"),
+                ));
             }
         } else {
             // No after time
             error!("Certificate has no after date");
-            return Err(StatusCode::BadCertificateInvalid);
+            return Err(Error::new(
+                StatusCode::BadCertificateInvalid,
+                "Certificate has no not_after date",
+            ));
         }
 
         trace!("Certificate is valid for this time");
@@ -710,7 +757,8 @@ impl X509 {
     fn get_alternate_names(&self) -> Option<x509::ext::pkix::name::GeneralNames> {
         use x509::ext::pkix::SubjectAltName;
 
-        let r: Result<Option<(bool, SubjectAltName)>, _> = self.value.tbs_certificate.get();
+        let r: Result<Option<(bool, SubjectAltName)>, _> =
+            self.value.tbs_certificate().get_extension();
         match r {
             Err(_) => None,
             Ok(option) => match option {
@@ -722,17 +770,21 @@ impl X509 {
         }
     }
 
-    /// Tests if the supplied hostname matches any of the dns alt subject name entries on the cert
-    pub fn is_hostname_valid(&self, hostname: &str) -> Result<(), StatusCode> {
+    /// Tests if the supplied hostname matches any of the dns or ip alt subject name entries on the cert
+    pub fn is_hostname_valid(&self, hostname: &str) -> Result<(), Error> {
         trace!("is_hostname_valid against {} on cert", hostname);
         // Look through alt subject names for a matching entry
         if hostname.is_empty() {
             error!("Hostname is empty");
-            Err(StatusCode::BadCertificateHostNameInvalid)
+            Err(Error::new(
+                StatusCode::BadCertificateHostNameInvalid,
+                "Certificate hostname is empty",
+            ))
         } else if let Some(subject_alt_names) = self.get_alternate_names() {
+            // Only dns names and ip addresses are valid host names.
             let found = subject_alt_names
                 .iter()
-                .skip(1) //skip the application uri
+                .filter(|n| matches!(n, GeneralName::DnsName(_) | GeneralName::IpAddress(_)))
                 .any(|n| {
                     let name = AlternateNames::convert_name(n);
                     match name {
@@ -745,47 +797,46 @@ impl X509 {
                 Ok(())
             } else {
                 warn!("Did not find hostname {hostname} in alt names {subject_alt_names:?}");
-                Err(StatusCode::BadCertificateHostNameInvalid)
+                Err(Error::new(StatusCode::BadCertificateHostNameInvalid, format!("Certificate hostname ({hostname}) not found in alt names ({subject_alt_names:?})")))
             }
         } else {
             // No alt names
             error!("Cert has no subject alt names at all");
-            Err(StatusCode::BadCertificateHostNameInvalid)
+            Err(Error::new(
+                StatusCode::BadCertificateHostNameInvalid,
+                "Certificate has no subject alt names",
+            ))
         }
     }
 
-    /// Tests if the supplied application uri matches the uri alt subject name entry on the cert
-    pub fn is_application_uri_valid(&self, application_uri: &str) -> Result<(), StatusCode> {
-        // Expecting the first subject alternative name to be a uri that matches with the supplied
-        // application uri
+    /// Tests if the supplied application uri matches one of the uri alt subject name entries on the cert
+    pub fn is_application_uri_valid(&self, application_uri: &str) -> Result<(), Error> {
         if let Some(alt_names) = self.get_alternate_names() {
-            if !alt_names.is_empty() {
-                match AlternateNames::convert_name(&alt_names[0]) {
-                    Some(val) => {
-                        if val == application_uri {
-                            Ok(())
-                        } else {
-                            error!(
-                                "Application uri {} does not match first alt name {}",
-                                application_uri, val
-                            );
-                            Err(StatusCode::BadCertificateUriInvalid)
-                        }
-                    }
-
-                    _ => {
-                        error!("Alternate name {:?} cannot be converted", alt_names[0]);
-                        Err(StatusCode::BadCertificateUriInvalid)
-                    }
-                }
-            } else {
-                error!("Cert has zero subject alt names");
-                Err(StatusCode::BadCertificateUriInvalid)
+            let uris: Vec<String> = alt_names
+                .iter()
+                .filter(|n| matches!(n, GeneralName::UniformResourceIdentifier(_)))
+                .filter_map(AlternateNames::convert_name)
+                .collect();
+            if uris.iter().any(|uri| uri == application_uri) {
+                return Ok(());
             }
+            error!(
+                "Application uri {} does not match any uri alt name {:?}",
+                application_uri, uris
+            );
+            Err(Error::new(
+                StatusCode::BadCertificateUriInvalid,
+                format!(
+                    "Application uri {application_uri} does not match any uri alt name {uris:?}"
+                ),
+            ))
         } else {
             error!("Cert has no subject alt names at all");
             // No alt names
-            Err(StatusCode::BadCertificateUriInvalid)
+            Err(Error::new(
+                StatusCode::BadCertificateUriInvalid,
+                "Certificate has no subject alt names",
+            ))
         }
     }
 
@@ -811,8 +862,8 @@ impl X509 {
     pub fn not_before(&self) -> Result<ChronoUtc, X509Error> {
         let dur = self
             .value
-            .tbs_certificate
-            .validity
+            .tbs_certificate()
+            .validity()
             .not_before
             .to_unix_duration();
         let r = ChronoUtc::from_timestamp_micros(dur.as_micros() as i64);
@@ -826,8 +877,8 @@ impl X509 {
     pub fn not_after(&self) -> Result<ChronoUtc, X509Error> {
         let dur = self
             .value
-            .tbs_certificate
-            .validity
+            .tbs_certificate()
+            .validity()
             .not_after
             .to_unix_duration();
         let r = ChronoUtc::from_timestamp_micros(dur.as_micros() as i64);
@@ -866,7 +917,6 @@ mod tests {
     #[test]
     fn alt_hostnames() {
         let mut alt_host_names = AlternateNames::new();
-        alt_host_names.add_dns("uri:foo"); //the application uri
         alt_host_names.add_address("host2");
         alt_host_names.add_address("www.google.com");
         alt_host_names.add_address("192.168.1.1");
@@ -887,13 +937,89 @@ mod tests {
         let (x509, _pkey) = X509::cert_and_pkey(&args).unwrap();
 
         assert!(x509.is_hostname_valid("").is_err());
-        assert!(x509.is_hostname_valid("uri:foo").is_err()); // The application uri should not be valid
         assert!(x509.is_hostname_valid("192.168.1.0").is_err());
         assert!(x509.is_hostname_valid("www.cnn.com").is_err());
         assert!(x509.is_hostname_valid("host1").is_err());
 
-        args.alt_host_names.iter().skip(1).for_each(|n| {
+        args.alt_host_names.iter().for_each(|n| {
             assert!(x509.is_hostname_valid(n.as_str()).is_ok());
         })
+    }
+
+    fn cert_with_names(alt_host_names: AlternateNames) -> X509 {
+        let args = X509Data {
+            key_size: 2048,
+            common_name: "x".to_string(),
+            organization: "x.org".to_string(),
+            organizational_unit: "x.org ops".to_string(),
+            country: "EN".to_string(),
+            state: "London".to_string(),
+            alt_host_names,
+            certificate_duration_days: 60,
+        };
+        X509::cert_and_pkey(&args).unwrap().0
+    }
+
+    /// The spec says the certificate has exactly one URI (the application uri) and a DNS name or
+    /// IP for the machine, but not in which order. Some servers put the DNS name first, so the
+    /// checks can't assume the application uri is the first entry.
+    #[test]
+    fn alt_names_in_any_order() {
+        let mut names = AlternateNames::new();
+        names.add_dns("myhost");
+        names.add_uri("urn:my:app");
+        names.add_address("192.168.1.7");
+        let x509 = cert_with_names(names);
+
+        x509.is_hostname_valid("myhost").unwrap();
+        x509.is_hostname_valid("MYHOST").unwrap();
+        x509.is_hostname_valid("192.168.1.7").unwrap();
+        x509.is_application_uri_valid("urn:my:app").unwrap();
+
+        // The application uri is not a host name, wherever it sits in the list.
+        assert!(x509.is_hostname_valid("urn:my:app").is_err());
+        assert!(x509.is_hostname_valid("otherhost").is_err());
+        assert!(x509.is_application_uri_valid("urn:other:app").is_err());
+        assert!(x509.is_application_uri_valid("myhost").is_err());
+    }
+
+    /// With a real uri entry, a dns name that happens to look like the application uri doesn't count.
+    #[test]
+    fn dns_name_is_not_taken_for_the_application_uri() {
+        let mut names = AlternateNames::new();
+        names.add_dns("urn:my:app");
+        names.add_uri("urn:other:app");
+        let x509 = cert_with_names(names);
+
+        assert!(x509.is_application_uri_valid("urn:my:app").is_err());
+        x509.is_application_uri_valid("urn:other:app").unwrap();
+    }
+
+    /// Ensures that certificates lacking a dedicated UniformResourceIdentifier entry
+    /// are strictly rejected under OPC UA Part 6 compliance.
+    #[test]
+    fn reject_application_uri_stored_as_dns_name() {
+        let x509 = cert_with_names(AlternateNames::from(vec![
+            "urn:my:app".to_string(),
+            "myhost".to_string(),
+        ]));
+
+        // Must fail because the URI is stored as a DNS name instead of UniformResourceIdentifier
+        assert!(x509.is_application_uri_valid("urn:my:app").is_err());
+    }
+
+    /// Tests that UniformResourceIdentifier SAN entries are strictly ignored
+    /// when validating network hostnames.
+    #[test]
+    fn uri_entries_are_not_valid_hostnames() {
+        let mut alt_host_names = AlternateNames::new();
+        alt_host_names.add_uri("urn:my:app");
+        alt_host_names.add_dns("192.168.1.100");
+
+        let x509 = cert_with_names(alt_host_names);
+
+        // The application URI should never be matched as a network hostname
+        assert!(x509.is_hostname_valid("urn:my:app").is_err());
+        assert!(x509.is_hostname_valid("192.168.1.100").is_ok());
     }
 }

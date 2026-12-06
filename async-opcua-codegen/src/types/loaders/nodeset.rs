@@ -29,9 +29,13 @@ pub struct NodeSetTypeLoader<'a> {
 /// Any other type is not currently allowed, as it's not clear what that would even mean.
 enum BuiltInTypeVariant {
     Enumeration,
+    SByte,
     Byte,
+    Int16,
     UInt16,
+    Int32,
     UInt32,
+    Int64,
     UInt64,
     Structure,
 }
@@ -109,9 +113,13 @@ impl<'a> NodeSetTypeLoader<'a> {
         let fields = self.collect_fields(&id, cache)?;
 
         match variant {
-            BuiltInTypeVariant::Byte
+            BuiltInTypeVariant::SByte
+            | BuiltInTypeVariant::Byte
+            | BuiltInTypeVariant::Int16
             | BuiltInTypeVariant::UInt16
+            | BuiltInTypeVariant::Int32
             | BuiltInTypeVariant::UInt32
+            | BuiltInTypeVariant::Int64
             | BuiltInTypeVariant::UInt64
             | BuiltInTypeVariant::Enumeration => {
                 let ty = EnumType {
@@ -131,19 +139,22 @@ impl<'a> NodeSetTypeLoader<'a> {
                         .collect(),
                     documentation: node.base.base.documentation.clone(),
                     typ: match variant {
+                        BuiltInTypeVariant::SByte => EnumReprType::i8,
                         BuiltInTypeVariant::Byte => EnumReprType::u8,
-                        // This is weird, we may want to look into why we're using signed types here.
-                        BuiltInTypeVariant::UInt16 => EnumReprType::i16,
-                        BuiltInTypeVariant::UInt32 => EnumReprType::i32,
-                        BuiltInTypeVariant::UInt64 => EnumReprType::i64,
+                        BuiltInTypeVariant::Int16 => EnumReprType::i16,
+                        BuiltInTypeVariant::UInt16 => EnumReprType::u16,
+                        BuiltInTypeVariant::Int32 => EnumReprType::i32,
+                        BuiltInTypeVariant::UInt32 => EnumReprType::u32,
+                        BuiltInTypeVariant::Int64 => EnumReprType::i64,
+                        BuiltInTypeVariant::UInt64 => EnumReprType::u64,
                         BuiltInTypeVariant::Enumeration => EnumReprType::i32,
                         _ => unreachable!(),
                     },
                     size: match variant {
-                        BuiltInTypeVariant::Byte => 1,
-                        BuiltInTypeVariant::UInt16 => 2,
-                        BuiltInTypeVariant::UInt32 => 4,
-                        BuiltInTypeVariant::UInt64 => 8,
+                        BuiltInTypeVariant::Byte | BuiltInTypeVariant::SByte => 1,
+                        BuiltInTypeVariant::UInt16 | BuiltInTypeVariant::Int16 => 2,
+                        BuiltInTypeVariant::UInt32 | BuiltInTypeVariant::Int32 => 4,
+                        BuiltInTypeVariant::UInt64 | BuiltInTypeVariant::Int64 => 8,
                         // Enums are integers.
                         BuiltInTypeVariant::Enumeration => 4,
                         _ => unreachable!(),
@@ -247,9 +258,9 @@ impl<'a> NodeSetTypeLoader<'a> {
         id: &ParsedNodeId,
         cache: &SchemaCache,
     ) -> Result<TypeInfo, CodeGenError> {
-        let r = if id.namespace == self.input.own_namespace_index {
+        let r = if id.namespace == self.input.own_namespace_index() {
             self.input
-                .get_type_names()?
+                .get_type_info()?
                 .get(id)
                 .cloned()
                 .ok_or_else(|| {
@@ -258,22 +269,23 @@ impl<'a> NodeSetTypeLoader<'a> {
         } else {
             let ns = self
                 .input
-                .namespaces
+                .namespaces()
                 .get(id.namespace as usize)
                 .ok_or_else(|| {
                     CodeGenError::other(format!(
                         "Namespace {} not found in schema {}",
-                        id.namespace, self.input.uri
+                        id.namespace,
+                        self.input.uri()
                     ))
                 })?;
 
             let schema = cache.get_nodeset(ns)?;
             let next_id = ParsedNodeId {
                 value: id.value.clone(),
-                namespace: schema.own_namespace_index,
+                namespace: schema.own_namespace_index(),
             };
             schema
-                .get_type_names()?
+                .get_type_info()?
                 .get(&next_id)
                 .cloned()
                 .ok_or_else(|| {
@@ -308,9 +320,13 @@ impl<'a> NodeSetTypeLoader<'a> {
     ) -> Result<BuiltInTypeVariant, CodeGenError> {
         if id.namespace == 0 {
             match id.value {
+                NodeIdVariant::Numeric(2) => return Ok(BuiltInTypeVariant::SByte),
                 NodeIdVariant::Numeric(3) => return Ok(BuiltInTypeVariant::Byte),
+                NodeIdVariant::Numeric(4) => return Ok(BuiltInTypeVariant::Int16),
                 NodeIdVariant::Numeric(5) => return Ok(BuiltInTypeVariant::UInt16),
+                NodeIdVariant::Numeric(6) => return Ok(BuiltInTypeVariant::Int32),
                 NodeIdVariant::Numeric(7) => return Ok(BuiltInTypeVariant::UInt32),
+                NodeIdVariant::Numeric(8) => return Ok(BuiltInTypeVariant::Int64),
                 NodeIdVariant::Numeric(9) => return Ok(BuiltInTypeVariant::UInt64),
                 NodeIdVariant::Numeric(29) => return Ok(BuiltInTypeVariant::Enumeration),
                 NodeIdVariant::Numeric(22) => return Ok(BuiltInTypeVariant::Structure),
@@ -318,7 +334,7 @@ impl<'a> NodeSetTypeLoader<'a> {
             }
         }
 
-        if id.namespace == schema.own_namespace_index {
+        if id.namespace == schema.own_namespace_index() {
             let Some(parent) = schema.get_parent_type_ids()?.get(id) else {
                 return Err(CodeGenError::other(format!(
                     "Did not find parent of data type {orig}. Last known parent is {id}"
@@ -327,19 +343,20 @@ impl<'a> NodeSetTypeLoader<'a> {
             Self::find_builtin_type_variant(orig, parent, schema, cache)
         } else {
             let ns = schema
-                .namespaces
+                .namespaces()
                 .get(id.namespace as usize)
                 .ok_or_else(|| {
                     CodeGenError::other(format!(
                         "Namespace {} not found in schema {}",
-                        id.namespace, schema.uri
+                        id.namespace,
+                        schema.uri()
                     ))
                 })?;
 
             let schema = cache.get_nodeset(ns)?;
             let next_id = ParsedNodeId {
                 value: id.value.clone(),
-                namespace: schema.own_namespace_index,
+                namespace: schema.own_namespace_index(),
             };
             let Some(parent) = schema.get_parent_type_ids()?.get(&next_id) else {
                 return Err(CodeGenError::other(format!(
@@ -353,7 +370,7 @@ impl<'a> NodeSetTypeLoader<'a> {
 
     pub fn load_types(self, cache: &SchemaCache) -> Result<Vec<LoadedType>, CodeGenError> {
         let mut res = Vec::new();
-        for node in &self.input.xml.nodes {
+        for node in &self.input.xml().nodes {
             let UANode::DataType(d) = node else {
                 continue;
             };

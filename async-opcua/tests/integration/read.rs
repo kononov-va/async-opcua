@@ -1,9 +1,10 @@
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
 
 use crate::utils::{client_user_token, default_server, Tester};
 
 use super::utils::{array_value, read_value_id, read_value_ids, setup};
 use chrono::TimeDelta;
+use futures::TryStreamExt;
 use opcua::{
     client::HistoryReadAction,
     server::address_space::{
@@ -17,27 +18,121 @@ use opcua::{
         WriteMask,
     },
 };
-use opcua_client::{services::Read, DefaultRetryPolicy, ExponentialBackoff, UARequest};
+use opcua_client::{
+    browser::BrowseFilter, custom_types::DataTypeTreeBuilder, services::Read, DefaultRetryPolicy,
+    ExponentialBackoff, UARequest,
+};
+use opcua_types::{custom::DataTypeTree, BrowseResultMaskFlags, TryFromVariant};
 
 #[tokio::test]
 async fn read() {
     let (tester, _nm, session) = setup().await;
 
-    // Read the service level
+    // Read the service level, plus the ServerArray, which must contain this
+    // server's application URI at index 0 (OPC UA Part 5, 6.3.1).
     tester.handle.set_service_level(123);
     let r = session
         .read(
-            &[read_value_id(
-                AttributeId::Value,
-                VariableId::Server_ServiceLevel,
-            )],
+            &[
+                read_value_id(AttributeId::Value, VariableId::Server_ServiceLevel),
+                read_value_id(AttributeId::Value, VariableId::Server_ServerArray),
+            ],
             TimestampsToReturn::Both,
             0.0,
         )
         .await
         .unwrap();
-    assert_eq!(1, r.len());
-    assert_eq!(&Variant::Byte(123), r[0].value.as_ref().unwrap())
+    assert_eq!(2, r.len());
+    assert_eq!(&Variant::Byte(123), r[0].value.as_ref().unwrap());
+    assert_eq!(Some(StatusCode::Good), r[1].status);
+    assert_eq!(
+        array_value(&r[1]),
+        &vec![Variant::String("urn:integration_server".into())]
+    );
+}
+
+#[tokio::test]
+async fn read_configured_server_capabilities() {
+    use opcua_client::browser::BrowseFilter;
+    use VariableId::*;
+
+    for (max_items, diagnostics) in [(11, true), (0, false)] {
+        let mut server = default_server()
+            .max_sessions(7)
+            .locale_ids(vec!["ko-KR".into(), "en".into()])
+            .diagnostics_enabled(diagnostics);
+        let limits = &mut server.limits_mut().subscriptions;
+        limits.max_subscriptions_per_session = 3;
+        limits.max_monitored_items_per_sub = max_items;
+        limits.max_monitored_item_queue_size = 9;
+        let mut tester = Tester::new(server, false).await;
+        let session = tester
+            .connect_and_wait(
+                opcua_crypto::SecurityPolicy::None,
+                opcua_types::MessageSecurityMode::None,
+                opcua_client::IdentityToken::Anonymous,
+            )
+            .await
+            .unwrap();
+
+        let properties = [
+            (
+                Server_ServerCapabilities_LocaleIdArray,
+                Some(vec!["ko-KR".to_owned(), "en".to_owned()].into()),
+            ),
+            (Server_ServerCapabilities_MaxSessions, Some(7u32.into())),
+            (
+                Server_ServerCapabilities_MaxSubscriptionsPerSession,
+                Some(3u32.into()),
+            ),
+            (
+                Server_ServerCapabilities_MaxMonitoredItemsPerSubscription,
+                (max_items > 0).then_some(11u32.into()),
+            ),
+            (
+                Server_ServerCapabilities_MaxMonitoredItemsQueueSize,
+                Some(9u32.into()),
+            ),
+            (Server_ServerCapabilities_MaxSubscriptions, None),
+            (Server_ServerCapabilities_MaxMonitoredItems, None),
+            (Server_ServerCapabilities_MaxSelectClauseParameters, None),
+            (Server_ServerCapabilities_MaxWhereClauseParameters, None),
+        ];
+        let cap = BrowseFilter::new_hierarchical()
+            .new_description_from_node(ObjectId::Server_ServerCapabilities.into());
+        let browse = session.browse(&[cap], 1000, None).await.unwrap();
+        let references = browse[0].references.as_ref().unwrap();
+        for (id, value) in &properties {
+            assert_eq!(
+                references.iter().any(|r| r.node_id.node_id == *id),
+                value.is_some(),
+                "{id:?}"
+            );
+        }
+
+        let mut expected = Vec::from(properties);
+        expected.push((
+            Server_ServerDiagnostics_EnabledFlag,
+            Some(diagnostics.into()),
+        ));
+        let nodes: Vec<_> = expected
+            .iter()
+            .map(|(id, _)| ReadValueId::new_value((*id).into()))
+            .collect();
+        let results = session
+            .read(&nodes, TimestampsToReturn::Both, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), nodes.len());
+        for (dv, (id, value)) in results.into_iter().zip(expected) {
+            if let Some(value) = value {
+                assert_eq!(dv.status(), StatusCode::Good, "{id:?}");
+                assert_eq!(dv.value, Some(value), "{id:?}");
+            } else {
+                assert_eq!(dv.status(), StatusCode::BadNodeIdUnknown, "{id:?}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -699,7 +794,7 @@ async fn read_limits() {
         .read(&[], TimestampsToReturn::Both, 0.0)
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadNothingToDo);
+    assert_eq!(r.status(), StatusCode::BadNothingToDo);
 
     // Invalid max age
     let r = session
@@ -710,7 +805,7 @@ async fn read_limits() {
         )
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadMaxAgeInvalid);
+    assert_eq!(r.status(), StatusCode::BadMaxAgeInvalid);
 
     // Invalid timestamps to return
     let r = session
@@ -721,7 +816,7 @@ async fn read_limits() {
         )
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadTimestampsToReturnInvalid);
+    assert_eq!(r.status(), StatusCode::BadTimestampsToReturnInvalid);
 
     // Too many operations
     let ops: Vec<_> = (0..(read_limit + 1))
@@ -731,7 +826,7 @@ async fn read_limits() {
         .read(&ops, TimestampsToReturn::Both, 0.0)
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadTooManyOperations);
+    assert_eq!(r.status(), StatusCode::BadTooManyOperations);
 
     // Exact number of operations, should not fail, though the reads will probably fail, mostly.
     let ops: Vec<_> = (0..read_limit)
@@ -1010,7 +1105,7 @@ async fn history_read_fail() {
         .history_read(action.clone(), TimestampsToReturn::Both, false, &[])
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadNothingToDo);
+    assert_eq!(r.status(), StatusCode::BadNothingToDo);
 
     let history_read_limit = tester
         .handle
@@ -1037,7 +1132,7 @@ async fn history_read_fail() {
         )
         .await
         .unwrap_err();
-    assert_eq!(r, StatusCode::BadTooManyOperations);
+    assert_eq!(r.status(), StatusCode::BadTooManyOperations);
 
     // Read without access
     let r = session
@@ -1114,7 +1209,7 @@ async fn read_retry() {
         )
         .await
         .unwrap_err();
-    assert_eq!(e, StatusCode::BadInternalError);
+    assert_eq!(e.status(), StatusCode::BadInternalError);
 
     // Use the retry method to send the remaining requests, two more will fail, then
     // the request will succeed.
@@ -1237,7 +1332,7 @@ async fn test_read_timeout() {
         .send(session.channel())
         .await
         .unwrap_err();
-    assert!(matches!(r, StatusCode::BadTimeout));
+    assert!(matches!(r.status(), StatusCode::BadTimeout));
 
     // Now, wait for a bit, so that the client receives the late response from the server.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1251,4 +1346,107 @@ async fn test_read_timeout() {
         )
         .await
         .unwrap();
+}
+
+fn is_data_type_nullable(dt: &NodeId, type_tree: &DataTypeTree) -> bool {
+    // Should be unreachable. Just assume any we don't hit are structures of some sort.
+    let Some(dt) = type_tree.parent_ids().get_builtin_type(dt) else {
+        return true;
+    };
+    dt.is_nullable()
+}
+
+#[tokio::test]
+async fn check_server_data_types() {
+    let (_tester, _, session) = setup().await;
+
+    // List all variables under the server node.
+    // The filter needs to contain other node classes as well, as we want to traverse the entire hierarchy.
+    let filter = BrowseFilter::new_hierarchical()
+        .result_mask(BrowseResultMaskFlags::NodeClass | BrowseResultMaskFlags::DisplayName);
+    let initial = vec![filter.new_description_from_node(ObjectId::Server.into())];
+    let browser = session.browser().handler(filter).run(initial);
+    let results: Vec<_> = browser.try_collect().await.unwrap();
+
+    let type_tree = DataTypeTreeBuilder::new(|f| f.namespace <= 2)
+        .build(&session)
+        .await
+        .unwrap();
+
+    // For each resulting node, get the data type and value, in chunks of 1000 read value IDs at a time.
+    let mut variable_requests = Vec::new();
+    for n in results.into_iter().flat_map(|r| r.into_results().1) {
+        if n.node_class == NodeClass::Variable {
+            variable_requests.push(ReadValueId::new(
+                n.node_id.node_id.clone(),
+                AttributeId::DataType,
+            ));
+            variable_requests.push(ReadValueId::new_value(n.node_id.node_id));
+        }
+    }
+    let mut var_info = HashMap::new();
+
+    for chunk in variable_requests.chunks(1000) {
+        let values = session
+            .read(chunk, TimestampsToReturn::Neither, 0.0)
+            .await
+            .unwrap();
+        for (req, res) in chunk.chunks(2).zip(values.chunks(2)) {
+            var_info.insert(
+                req[0].node_id.clone(),
+                (
+                    NodeId::try_from_variant(res[0].value.clone().unwrap()).unwrap(),
+                    res[1].clone(),
+                ),
+            );
+        }
+    }
+
+    // Check that each variable has the correct results.
+    let mut errors = Vec::new();
+    for (id, (dt, dv)) in var_info {
+        let nullable = is_data_type_nullable(&dt, &type_tree);
+        let status = dv.status.unwrap_or_default();
+        let Some(val) = &dv.value else {
+            if !nullable && status.is_good() {
+                errors.push(format!(
+                    "{id} is null, but has a non-nullable data type {dt}"
+                ));
+            }
+            continue;
+        };
+        if val.is_empty() {
+            if !nullable && status.is_good() {
+                errors.push(format!(
+                    "{id} is null, but has a non-nullable data type {dt}"
+                ));
+            }
+            continue;
+        }
+
+        // If it's an empty array then technically anything is valid.
+        if let Variant::Array(a) = val {
+            if a.values.is_empty() {
+                continue;
+            }
+        }
+
+        if val
+            .data_type()
+            .is_none_or(|v| !type_tree.parent_ids().is_descendant_of(&dt, &v.node_id)
+                // Special case enumerations, they are returned as integers, but types descend from Enumeration
+                && (v.node_id != DataTypeId::Int32 || !type_tree.parent_ids().is_descendant_of(&dt, &DataTypeId::Enumeration.into()))
+            )
+        {
+            errors.push(format!(
+                "{id} does not have the expected data type {dt}, but is instead {} ({})",
+                val.data_type()
+                    .map_or_else(|| "None".to_owned(), |n| n.node_id.to_string()),
+                val
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        panic!("One or more errors: {}", errors.join("\n"));
+    }
 }

@@ -3,10 +3,13 @@ name = "async-opcua-mqtt-client"
 version = "0.13.0"
 authors = ["Adam Lock <locka99@gmail.com>"]
 edition = "2021"
+publish = false
+
+[lints]
 
 [dependencies]
 pico-args = "0.5"
-rumqttc = "0.23"
+rumqttc = "0.25"
 tokio = { workspace = true }
 env_logger = { workspace = true }
 

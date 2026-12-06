@@ -1,3 +1,5 @@
+//! CLI tool to generate rust types from OPC-UA schemas.
+
 use std::process::ExitCode;
 
 use env_logger::Env;
@@ -34,16 +36,9 @@ async-opcua-codegen [config].yml
     let config_text =
         std::fs::read_to_string(&config_path).expect("Failed to read config from file");
     let config: CodeGenConfig =
-        serde_yaml::from_str(&config_text).expect("Failed to parse config file");
+        yaml_serde::from_str(&config_text).expect("Failed to parse config file");
 
-    let mut path_str = root_path
-        .to_str()
-        .expect("Config file path must be a valid UTF-8 string");
-    if path_str.is_empty() {
-        path_str = ".";
-    }
-
-    run_codegen(&config, path_str)?;
+    run_codegen(&config, root_path)?;
 
     Ok(())
 }

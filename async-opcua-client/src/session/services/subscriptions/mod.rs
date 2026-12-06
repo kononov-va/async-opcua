@@ -48,6 +48,7 @@ pub(crate) struct ModifyMonitoredItem {
     pub id: u32,
     pub sampling_interval: f64,
     pub queue_size: u32,
+    pub filter: ExtensionObject,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +126,10 @@ impl MonitoredItem {
 
     pub(crate) fn set_queue_size(&mut self, value: usize) {
         self.queue_size = value;
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: ExtensionObject) {
+        self.filter = filter;
     }
 
     pub(crate) fn set_monitoring_mode(&mut self, monitoring_mode: MonitoringMode) {
@@ -310,6 +315,7 @@ impl Subscription {
             {
                 monitored_item.set_sampling_interval(i.sampling_interval);
                 monitored_item.set_queue_size(i.queue_size as usize);
+                monitored_item.set_filter(i.filter.clone());
             }
         });
     }
@@ -442,6 +448,10 @@ impl PublishLimits {
 
     fn calculate_publish_limits(&mut self) {
         self.min_publish_requests = self.subscriptions * Self::REQUESTS_PER_SUBSCRIPTION;
+        if self.publish_interval.is_zero() {
+            self.max_publish_requests = self.min_publish_requests;
+            return;
+        }
         self.max_publish_requests = (self.message_roundtrip.as_millis() as f32
             / self.publish_interval.as_millis() as f32)
             .ceil() as usize
@@ -532,6 +542,11 @@ impl<'a> PreInsertMonitoredItems<'a> {
         for (temp_id, item) in self.temp_ids.iter_mut().zip(results.iter()) {
             if item.result.status_code.is_good() {
                 temp_id.created = true;
+                let filter = if item.result.filter_result.is_null() {
+                    item.requested_parameters.filter.clone()
+                } else {
+                    item.result.filter_result.clone()
+                };
                 items_to_create.push(CreateMonitoredItem {
                     id: item.result.monitored_item_id,
                     client_handle: item.requested_parameters.client_handle,
@@ -540,7 +555,7 @@ impl<'a> PreInsertMonitoredItems<'a> {
                     monitoring_mode: item.monitoring_mode,
                     queue_size: item.result.revised_queue_size,
                     sampling_interval: item.result.revised_sampling_interval,
-                    filter: item.requested_parameters.filter.clone(),
+                    filter,
                 });
             }
         }

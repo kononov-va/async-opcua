@@ -3,11 +3,14 @@ name = "async-opcua-demo-server"
 version = "0.13.0"
 authors = ["Adam Lock <locka99@gmail.com>"]
 edition = "2021"
+publish = false
+
+[lints]
 
 [dependencies]
 chrono = { workspace = true }
 log = { workspace = true }
-log4rs = "1.2"
+log4rs = "1.4"
 pico-args = "0.5"
 rand = { workspace = true }
 tokio = { workspace = true }

@@ -17,7 +17,8 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    random, AesDerivedKeys, CertificateStore, KeySize, PrivateKey, PublicKey, SecurityPolicy, X509,
+    AesDerivedKeys, CertificateStore, DiffieHellmanExchange, KeySize, PrivateKey, PublicKey,
+    SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
     status_code::StatusCode, write_bytes, write_u32, write_u8, ByteString, ChannelSecurityToken,
@@ -31,17 +32,6 @@ use super::{
     security_header::{AsymmetricSecurityHeader, SecurityHeader, SymmetricSecurityHeader},
 };
 
-#[derive(Debug, PartialEq)]
-/// Role of an application in OPC-UA communication.
-pub enum Role {
-    /// Role is unknown.
-    Unknown,
-    /// Role is client.
-    Client,
-    /// Role is server.
-    Server,
-}
-
 #[derive(Debug)]
 struct RemoteKeys {
     keys: AesDerivedKeys,
@@ -49,10 +39,9 @@ struct RemoteKeys {
 }
 
 /// Holds all of the security information related to this session
-#[derive(Debug)]
 pub struct SecureChannel {
     // The side of the secure channel that this role belongs to, client or server
-    role: Role,
+    role: SecureChannelRole,
     /// The security policy for the connection, None or Encryption/Signing settings
     security_policy: SecurityPolicy,
     /// The security mode for the connection, None, Sign, SignAndEncrypt
@@ -75,6 +64,12 @@ pub struct SecureChannel {
     remote_nonce: Vec<u8>,
     /// Our nonce generated while handling open secure channel
     local_nonce: Vec<u8>,
+    /// State for an ongoing diffie-hellman exchange, if any.
+    /// This is performed as part of the OpenSecureChannel process.
+    /// It is initiated by the client, and completed when both sides
+    /// have exchanged nonces.
+    diffie_hellman_state: Option<Box<dyn DiffieHellmanExchange>>,
+
     /// Client (i.e. other end's set of keys) Symmetric Signing Key, Encrypt Key, IV
     ///
     /// This is a map of channel token ids and their respective keys. We need to keep
@@ -91,11 +86,17 @@ pub struct SecureChannel {
 }
 
 impl SecureChannel {
-    /// For testing purposes only
+    /// For testing purposes only. Creates a client role secure channel.
     #[cfg(test)]
     pub fn new_no_certificate_store() -> SecureChannel {
+        Self::new_no_certificate_store_with_role(SecureChannelRole::Client)
+    }
+
+    /// For testing purposes only
+    #[cfg(test)]
+    pub fn new_no_certificate_store_with_role(role: SecureChannelRole) -> SecureChannel {
         SecureChannel {
-            role: Role::Unknown,
+            role,
             security_policy: SecurityPolicy::None,
             security_mode: MessageSecurityMode::None,
             secure_channel_id: 0,
@@ -110,6 +111,7 @@ impl SecureChannel {
             local_keys: None,
             encoding_context: Default::default(),
             remote_keys: HashMap::new(),
+            diffie_hellman_state: None,
         }
     }
 
@@ -117,7 +119,7 @@ impl SecureChannel {
     /// and role.
     pub fn new(
         certificate_store: Arc<RwLock<CertificateStore>>,
-        role: Role,
+        role: SecureChannelRole,
         encoding_context: Arc<RwLock<ContextOwned>>,
     ) -> SecureChannel {
         let (cert, private_key) = {
@@ -154,12 +156,13 @@ impl SecureChannel {
             local_keys: None,
             encoding_context,
             remote_keys: HashMap::new(),
+            diffie_hellman_state: None,
         }
     }
 
     /// Return `true` if this channel is for a client.
     pub fn is_client_role(&self) -> bool {
-        self.role == Role::Client
+        self.role == SecureChannelRole::Client
     }
 
     /// Set the application certificate.
@@ -219,7 +222,9 @@ impl SecureChannel {
     pub fn set_security_token(&mut self, channel_token: ChannelSecurityToken) {
         self.secure_channel_id = channel_token.channel_id;
         self.token_id = channel_token.token_id;
-        self.token_created_at = channel_token.created_at;
+        // Use the local time for token creation instead of the time in the message,
+        // as that is server time, and we want to renew based on _client_ time.
+        self.token_created_at = DateTime::now();
         self.token_lifetime = channel_token.revised_lifetime;
     }
 
@@ -335,17 +340,29 @@ impl SecureChannel {
     }
 
     /// Creates a nonce for the connection. The nonce should be the same size as the symmetric key
-    pub fn create_random_nonce(&mut self) {
-        self.local_nonce
-            .resize(self.security_policy.secure_channel_nonce_length(), 0);
-        random::bytes(&mut self.local_nonce);
+    pub fn begin_diffie_hellman_exchange(&mut self) {
+        let exchange = self
+            .security_policy
+            .begin_diffie_hellman_exchange(self.role);
+        self.local_nonce = exchange.get_local_nonce();
+        self.diffie_hellman_state = Some(exchange);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_diffie_hellman_exchange_with_local_nonce(&mut self, local_nonce: &[u8]) {
+        let mut exchange = self
+            .security_policy
+            .begin_diffie_hellman_exchange(self.role);
+        exchange.set_local_nonce(local_nonce);
+        self.local_nonce = exchange.get_local_nonce();
+        self.diffie_hellman_state = Some(exchange);
     }
 
     /// Sets the remote certificate
     pub fn set_remote_cert_from_byte_string(
         &mut self,
         remote_cert: &ByteString,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
         self.remote_cert = if remote_cert.is_null_or_empty() {
             None
         } else {
@@ -364,10 +381,7 @@ impl SecureChannel {
     }
 
     /// For secure channel requests, validate that the nonce has the correct length.
-    pub fn validate_secure_channel_nonce_length(
-        &self,
-        nonce: &ByteString,
-    ) -> Result<(), StatusCode> {
+    pub fn validate_secure_channel_nonce_length(&self, nonce: &ByteString) -> Result<(), Error> {
         if self.security_policy != SecurityPolicy::None
             && nonce.len() != self.security_policy.secure_channel_nonce_length()
         {
@@ -377,7 +391,15 @@ impl SecureChannel {
                 self.security_policy.secure_channel_nonce_length(),
                 nonce
             );
-            Err(StatusCode::BadNonceInvalid)
+            Err(Error::new(
+                StatusCode::BadNonceInvalid,
+                format!(
+                    "Nonce is invalid length {}, expecting {}. {:?}",
+                    nonce.len(),
+                    self.security_policy.secure_channel_nonce_length(),
+                    nonce
+                ),
+            ))
         } else {
             Ok(())
         }
@@ -387,13 +409,16 @@ impl SecureChannel {
     pub fn set_remote_nonce_from_byte_string(
         &mut self,
         remote_nonce: &ByteString,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
         if let Some(ref remote_nonce) = remote_nonce.value {
             self.remote_nonce = remote_nonce.to_vec();
             Ok(())
         } else if self.security_policy != SecurityPolicy::None {
             error!("Remote nonce is invalid {:?}", remote_nonce);
-            Err(StatusCode::BadNonceInvalid)
+            Err(Error::new(
+                StatusCode::BadNonceInvalid,
+                "Remote nonce is invalid",
+            ))
         } else {
             Ok(())
         }
@@ -432,22 +457,20 @@ impl SecureChannel {
     /// The Client keys are used to secure Messages sent by the Client. The Server keys
     /// are used to secure Messages sent by the Server.
     ///
-    pub fn derive_keys(&mut self) {
-        self.insert_remote_keys(
-            self.security_policy
-                .make_secure_channel_keys(&self.local_nonce, &self.remote_nonce),
-        );
-        self.local_keys = Some(
-            self.security_policy
-                .make_secure_channel_keys(&self.remote_nonce, &self.local_nonce),
-        );
-        trace!("Remote nonce = {:?}", self.remote_nonce);
-        trace!("Local nonce = {:?}", self.local_nonce);
-        trace!(
-            "Derived remote keys = {:?}",
-            self.get_remote_keys(self.token_id)
-        );
-        trace!("Derived local keys = {:?}", self.local_keys);
+    pub fn derive_keys(&mut self) -> Result<(), Error> {
+        let Some(exchange) = self.diffie_hellman_state.take() else {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Diffie-Hellman exchange has not been started",
+            ));
+        };
+
+        let key_pair = exchange.derive_keypair(&self.remote_nonce)?;
+
+        self.insert_remote_keys(key_pair.remote);
+        self.local_keys = Some(key_pair.local);
+
+        Ok(())
     }
 
     /// Get the deadline as an [`Instant`] for token renewal, used
@@ -720,7 +743,7 @@ impl SecureChannel {
 
     fn decrypt_open_secure_channel(
         &self,
-        src: Vec<u8>,
+        src: bytes::Bytes,
         security_header: SecurityHeader,
         encrypted_range: Range<usize>,
     ) -> Result<(MessageChunk, SecurityPolicy), Error> {
@@ -801,12 +824,12 @@ impl SecureChannel {
 
         let msg = Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?;
 
-        Ok((MessageChunk { data: msg }, security_policy))
+        Ok((MessageChunk { data: msg.into() }, security_policy))
     }
 
     fn decrypt_chunk(
         &self,
-        src: Vec<u8>,
+        src: bytes::Bytes,
         security_header: SecurityHeader,
         signed_range: Range<usize>,
         encrypted_range: Range<usize>,
@@ -836,7 +859,7 @@ impl SecureChannel {
 
         // Value returned from symmetric_decrypt_and_verify is the end of the actual decrypted data.
         Ok(MessageChunk {
-            data: Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?,
+            data: Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?.into(),
         })
     }
 
@@ -849,7 +872,7 @@ impl SecureChannel {
     }
 
     /// Decrypts and verifies the body data if the mode / policy requires it
-    pub fn verify_and_remove_security(&self, src: Vec<u8>) -> Result<MessageChunk, Error> {
+    pub fn verify_and_remove_security(&self, src: bytes::Bytes) -> Result<MessageChunk, Error> {
         // Get message & security header from data
         let (message_header, security_header, encrypted_data_offset) =
             self.decode_message_header(&src)?;
@@ -881,7 +904,7 @@ impl SecureChannel {
     /// if the message is an OpenSecureChannel request.
     pub fn verify_and_remove_security_server(
         &mut self,
-        src: Vec<u8>,
+        src: bytes::Bytes,
     ) -> Result<MessageChunk, Error> {
         // Get message & security header from data
         let (message_header, security_header, encrypted_data_offset) =
@@ -1162,12 +1185,6 @@ impl SecureChannel {
     /// Get the local nonce.
     pub fn local_nonce(&self) -> &[u8] {
         &self.local_nonce
-    }
-
-    /// Set the local nonce.
-    pub fn set_local_nonce(&mut self, local_nonce: &[u8]) {
-        self.local_nonce.clear();
-        self.local_nonce.extend_from_slice(local_nonce);
     }
 
     /// Get the local nonce as a byte string.
